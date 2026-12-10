@@ -248,11 +248,15 @@ spec:
 
 #### Customize the provisioning template
 
-By default, CAPT generates a Tinkerbell Template for each machine based on the OS image settings in the
-`TinkerbellCluster` and `TinkerbellMachineTemplate`. For most deployments you will want to override the
-default template to control exactly which actions run during provisioning.
+If no custom template is configured, CAPT generates a built-in Tinkerbell Template for each machine
+based on the OS image settings in the `TinkerbellCluster` and `TinkerbellMachineTemplate`. The
+built-in default is deprecated; configure a template to control the provisioning actions instead.
 
-Set the `templateOverride` field in the `TinkerbellMachineTemplate` spec with a full
+The deprecated `templateOverride` and `templateOverrideRef` fields remain supported as aliases for
+`templateInline` and `templateRef`. A `templateRef` contains only a Template name and resolves in
+the selected Hardware's namespace.
+
+Set the `templateInline` field in the `TinkerbellMachineTemplate` spec with a full
 [Tinkerbell Template](https://docs.tinkerbell.org) definition. The template supports Go template
 variables for hardware-specific values:
 
@@ -271,9 +275,24 @@ workflow creation time from the Hardware's `spec.metadata.instance.id` via the W
 When CAPT creates a Tinkerbell Template for a machine, it evaluates these sources in order
 and uses the first one found:
 
-1. **`TinkerbellMachineTemplate.spec.template.spec.templateOverride`** — machine-level override, set directly in the CAPI manifest.
-2. **Hardware annotation `hardware.tinkerbell.org/capt-template-override`** — set the annotation value to the name of an existing `Template` resource in the same namespace as the Hardware. This enables per-hardware template overrides without changing CAPI objects.
-3. **`TinkerbellCluster.spec.templateOverride`** (or `templateOverrideRef`) — cluster-wide override applied to all machines that don't match a higher-priority source.
+1. **Hardware annotation `hardware.tinkerbell.org/capt-template-override`** — the name of an existing `Template` in the Hardware's namespace. Use this for a per-host exception to a machine or cluster template.
+2. **`TinkerbellMachine.spec.templateInline` or `templateRef`** — typically set in `TinkerbellMachineTemplate.spec.template.spec` for Machines created by a MachineDeployment or KubeadmControlPlane. The deprecated `templateOverride` is also supported.
+3. **`TinkerbellCluster.spec.templateInline` or `templateRef`** — the cluster-wide template. The deprecated `templateOverride` and `templateOverrideRef` are also supported.
+4. **Built-in default** — generated from the image lookup fields when no other source is set. This default is deprecated.
+
+Selection is per machine and occurs when CAPT creates its Tinkerbell Template; later changes do
+not update that Template. A missing or empty referenced Template is an error, not a reason to
+fall back. Conflicting template fields on the machine or cluster are also errors.
+
+The `TemplateResolved` condition on the TinkerbellMachine reports the source and, for references,
+the Template's namespace and name. It reports resolution, not whether Template creation or
+provisioning succeeded. Existing machines whose Templates were created before this condition was
+introduced may not have it.
+Inspect it with:
+
+```shell
+kubectl get tinkerbellmachine <name> -n <namespace> -o jsonpath='{.status.conditions[?(@.type=="TemplateResolved")]}'
+```
 
 Here is an example that streams an OS image to disk, configures cloud-init for the
 Tinkerbell metadata service, and kexecs into the installed OS:
@@ -294,7 +313,7 @@ spec:
         - labelSelector:
             matchLabels:
               tinkerbell.org/role: control-plane
-      templateOverride: |
+      templateInline: |
         version: "0.1"
         name: my-provisioning-template
         global_timeout: 6000

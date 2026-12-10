@@ -153,7 +153,7 @@ func (r *TinkerbellMachineReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	if isPaused {
 		log.Info("TinkerbellMachine is paused, skipping reconciliation")
 
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, scope.ensurePhaseWhilePaused()
 	}
 
 	// Validate the Machine is ready for full reconciliation.
@@ -165,7 +165,12 @@ func (r *TinkerbellMachineReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	if reason != "" {
 		log.Info("machine is not ready yet", "reason", reason)
 
-		return ctrl.Result{}, nil
+		waitReason := TinkerbellMachineWaitingForBootstrapDataReason
+		if machine == nil {
+			waitReason = TinkerbellMachineWaitingForOwnerMachineReason
+		}
+
+		return ctrl.Result{}, scope.waitFor(waitReason, reason)
 	}
 
 	if scope.MachineScheduledForDeletion() {
@@ -182,6 +187,10 @@ func (r *TinkerbellMachineReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	if bootstrapCloudConfig == "" {
 		const requeueAfter = 30 * time.Second
 
+		if err := scope.waitFor(TinkerbellMachineWaitingForBootstrapDataReason, "Bootstrap data is not available yet"); err != nil {
+			return ctrl.Result{}, err
+		}
+
 		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
 
@@ -193,7 +202,7 @@ func (r *TinkerbellMachineReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	if tinkerbellCluster == nil {
 		log.Info("TinkerbellCluster is not ready yet")
 
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, scope.waitFor(TinkerbellMachineWaitingForClusterInfrastructureReason, "TinkerbellCluster is not provisioned yet")
 	}
 
 	scope.machine = machine

@@ -124,18 +124,88 @@ func Test_Machine(t *testing.T) {
 	}
 }
 
+func Test_reconcileSetsPendingBeforeTemplateSetup(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		phase    infrastructurev1.TinkerbellMachinePhase
+		expected infrastructurev1.TinkerbellMachinePhase
+	}{
+		{
+			name:     "empty phase",
+			expected: infrastructurev1.TinkerbellMachinePhasePending,
+		},
+		{
+			name:     "existing phase",
+			phase:    infrastructurev1.TinkerbellMachinePhaseProvisioning,
+			expected: infrastructurev1.TinkerbellMachinePhaseProvisioning,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			machine := &infrastructurev1.TinkerbellMachine{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "my-machine",
+					Namespace: "mgmt-ns",
+				},
+				Spec: infrastructurev1.TinkerbellMachineSpec{
+					TinkerbellMachineConfig: infrastructurev1.TinkerbellMachineConfig{
+						TemplateRef: &infrastructurev1.LocalObjectRef{Name: "missing-template"},
+					},
+				},
+				Status: infrastructurev1.TinkerbellMachineStatus{
+					Phase:           tt.phase,
+					TargetNamespace: "tink-system",
+				},
+			}
+			scope := &machineReconcileScope{
+				ctx:               context.Background(),
+				tinkerbellMachine: machine,
+				tinkerbellClient:  newHardwareTestClient(g),
+			}
+			hw := &tinkv1.Hardware{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "my-hardware",
+					Namespace: "tink-system",
+				},
+				Spec: tinkv1.HardwareSpec{
+					Disks: []tinkv1.Disk{{Device: "/dev/sda"}},
+				},
+			}
+
+			g.Expect(scope.reconcile(hw)).To(HaveOccurred())
+			g.Expect(machine.Status.Phase).To(Equal(tt.expected))
+		})
+	}
+}
+
 func Test_tinkerbellNamespace(t *testing.T) {
 	t.Parallel()
 
 	cases := map[string]struct {
 		targetNamespace   string
+		machineNamespace  string
+		providerID        string
 		expectedNamespace string
 	}{
-		"returns_empty_when_nothing_persisted": {
-			expectedNamespace: "",
+		"falls back to the machine namespace": {
+			machineNamespace:  "management",
+			expectedNamespace: "management",
+		},
+		"recovers namespace from provider ID after a move": {
+			machineNamespace:  "management",
+			providerID:        "tinkerbell://external/hardware",
+			expectedNamespace: "external",
 		},
 		"returns_persisted_namespace": {
 			targetNamespace:   "tinkerbell",
+			machineNamespace:  "management",
+			providerID:        "tinkerbell://external/hardware",
 			expectedNamespace: "tinkerbell",
 		},
 	}
@@ -147,6 +217,12 @@ func Test_tinkerbellNamespace(t *testing.T) {
 
 			scope := &machineReconcileScope{
 				tinkerbellMachine: &infrastructurev1.TinkerbellMachine{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace: tc.machineNamespace,
+					},
+					Spec: infrastructurev1.TinkerbellMachineSpec{
+						ProviderID: tc.providerID,
+					},
 					Status: infrastructurev1.TinkerbellMachineStatus{
 						TargetNamespace: tc.targetNamespace,
 					},
@@ -248,6 +324,63 @@ func TestSetResourceOwnership(t *testing.T) {
 			}
 		})
 	}
+}
+
+func Test_removeTemplate_leaves_unowned_template(t *testing.T) {
+	t.Parallel()
+	g := NewWithT(t)
+
+	machineObject := &infrastructurev1.TinkerbellMachine{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "my-machine",
+			Namespace: "mgmt-ns",
+			UID:       "machine-uid",
+		},
+		Status: infrastructurev1.TinkerbellMachineStatus{TargetNamespace: "tink-system"},
+	}
+	sharedTemplate := &tinkv1.Template{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      machineObject.Name,
+			Namespace: machineObject.Status.TargetNamespace,
+		},
+	}
+	scope := &machineReconcileScope{
+		ctx:               context.Background(),
+		tinkerbellMachine: machineObject,
+		tinkerbellClient:  newHardwareTestClient(g, sharedTemplate),
+	}
+
+	g.Expect(scope.removeTemplate()).To(Succeed())
+
+	g.Expect(scope.tinkerbellClient.Get(scope.ctx, types.NamespacedName{
+		Name:      sharedTemplate.Name,
+		Namespace: sharedTemplate.Namespace,
+	}, &tinkv1.Template{})).To(Succeed())
+}
+
+func Test_ensureTemplate_rejects_unowned_template(t *testing.T) {
+	t.Parallel()
+	g := NewWithT(t)
+
+	scope := &machineReconcileScope{
+		ctx: context.Background(),
+		tinkerbellMachine: &infrastructurev1.TinkerbellMachine{
+			ObjectMeta: metav1.ObjectMeta{Name: "my-machine", Namespace: "mgmt-ns"},
+			Status:     infrastructurev1.TinkerbellMachineStatus{TargetNamespace: "tink-system"},
+		},
+		tinkerbellClient: newHardwareTestClient(g),
+	}
+	unownedTemplate := &tinkv1.Template{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      scope.tinkerbellMachine.Name,
+			Namespace: scope.tinkerbellNamespace(),
+		},
+	}
+	g.Expect(scope.tinkerbellClient.Create(scope.ctx, unownedTemplate)).To(Succeed())
+
+	err := scope.ensureTemplate(&tinkv1.Hardware{})
+	g.Expect(err).To(HaveOccurred())
+	g.Expect(err.Error()).To(ContainSubstring("not owned by TinkerbellMachine"))
 }
 
 func TestLabelToMachineMapper(t *testing.T) {
