@@ -21,8 +21,8 @@ spec:
       jsonPath: .metadata.labels.cluster\.x-k8s\.io/cluster-name
       name: Cluster
       type: string
-    - description: Tinkerbell instance state
-      jsonPath: .status.instanceState
+    - description: Tinkerbell machine state
+      jsonPath: .status.state
       name: State
       type: string
     - description: Machine ready status
@@ -675,14 +675,15 @@ spec:
                     type: array
                 type: object
               hardwareName:
-                description: |-
-                  Those fields are set programmatically, but they cannot be re-constructed from "state of the world", so
-                  we put them in spec instead of status.
+                description: HardwareName is the name of the Hardware selected for
+                  this machine.
                 type: string
               imageLookupBaseRegistry:
                 description: |-
                   ImageLookupBaseRegistry is the base Registry URL that is used for pulling images,
                   if not set, the default will be to use ghcr.io/tinkerbell/cluster-api-provider-tinkerbell.
+
+                  Deprecated: Only the built-in default template uses this field. Use TemplateInline or TemplateRef.
                 type: string
               imageLookupFormat:
                 description: |-
@@ -698,29 +699,68 @@ spec:
                   kubernetes/release: v1.13.0, v1.12.5-mybuild.1, or v1.17.3. For example, the default
                   image format of {{.BaseRegistry}}/{{.OSDistro}}-{{.OSVersion}}:{{.KubernetesVersion}}.gz will
                   attempt to pull the image from that location. See also: https://golang.org/pkg/text/template/
+
+                  Deprecated: Only the built-in default template uses this field. Use TemplateInline or TemplateRef.
                 type: string
               imageLookupOSDistro:
                 description: |-
                   ImageLookupOSDistro is the name of the OS distro to use when fetching machine images,
                   if not set it will default to ubuntu.
+
+                  Deprecated: Only the built-in default template uses this field. Use TemplateInline or TemplateRef.
                 type: string
               imageLookupOSVersion:
                 description: |-
                   ImageLookupOSVersion is the version of the OS distribution to use when fetching machine
                   images. If not set it will default based on ImageLookupOSDistro.
+
+                  Deprecated: Only the built-in default template uses this field. Use TemplateInline or TemplateRef.
                 type: string
               providerID:
-                description: providerID must match the provider ID as seen on the
+                description: ProviderID must match the provider ID as seen on the
                   node object corresponding to this machine.
                 maxLength: 512
                 minLength: 1
+                type: string
+              templateInline:
+                description: |-
+                  TemplateInline is an inline Tinkerbell Template definition for this machine. It takes
+                  precedence over the template configured on the TinkerbellCluster.
+                  Mutually exclusive with TemplateRef and TemplateOverride.
                 type: string
               templateOverride:
                 description: |-
                   TemplateOverride overrides the default Tinkerbell template used by CAPT.
                   You can learn more about Tinkerbell templates here: https://tinkerbell.org/docs/concepts/templates/
+
+                  Deprecated: Use TemplateInline instead.
                 type: string
+              templateRef:
+                description: |-
+                  TemplateRef is the name of a Tinkerbell Template object to use for this
+                  machine. It takes precedence over the template configured on the TinkerbellCluster and
+                  resolves in the namespace of the selected Hardware.
+                  Mutually exclusive with TemplateInline and TemplateOverride.
+                properties:
+                  name:
+                    description: Name is the name of the object.
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
             type: object
+            x-kubernetes-validations:
+            - message: hardwareName is immutable once set
+              rule: '!has(oldSelf.hardwareName) || (has(self.hardwareName) && self.hardwareName
+                == oldSelf.hardwareName)'
+            - message: providerID is immutable once set
+              rule: '!has(oldSelf.providerID) || (has(self.providerID) && self.providerID
+                == oldSelf.providerID)'
+            - message: at most one of templateInline, templateRef, templateOverride
+                may be set
+              rule: '[has(self.templateInline), has(self.templateRef), has(self.templateOverride)].filter(x,
+                x).size() <= 1'
           status:
             description: TinkerbellMachineStatus defines the observed state of TinkerbellMachine.
             properties:
@@ -836,12 +876,23 @@ spec:
                     type: boolean
                 type: object
               instanceStatus:
-                description: InstanceStatus is the status of the Tinkerbell device
-                  instance for this machine.
+                description: |-
+                  InstanceStatus is the status of the Tinkerbell device instance for this machine.
+
+                  Deprecated: Use State instead.
                 type: integer
               ready:
                 description: Ready is true when the provider resource is ready.
                 type: boolean
+              state:
+                description: State is the current provisioning state of the TinkerbellMachine.
+                enum:
+                - Pending
+                - Running
+                - Failed
+                - Timeout
+                - Success
+                type: string
               targetNamespace:
                 description: |-
                   TargetNamespace is the resolved namespace where Tinkerbell resources

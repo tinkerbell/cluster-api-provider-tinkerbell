@@ -304,18 +304,20 @@ func Test_hardwareForMachine_sums_preferred_affinity_weights(t *testing.T) {
 		tinkerbellMachine: &infrastructurev1.TinkerbellMachine{
 			ObjectMeta: metav1.ObjectMeta{Name: "myMachine", Namespace: namespace},
 			Spec: infrastructurev1.TinkerbellMachineSpec{
-				HardwareAffinity: &infrastructurev1.HardwareAffinity{
-					Preferred: []infrastructurev1.WeightedHardwareAffinityTerm{
-						{
-							Weight: 50,
-							HardwareAffinityTerm: infrastructurev1.HardwareAffinityTerm{
-								LabelSelector: metav1.LabelSelector{MatchLabels: map[string]string{"rack": "1"}},
+				TinkerbellMachineConfig: infrastructurev1.TinkerbellMachineConfig{
+					HardwareAffinity: &infrastructurev1.HardwareAffinity{
+						Preferred: []infrastructurev1.WeightedHardwareAffinityTerm{
+							{
+								Weight: 50,
+								HardwareAffinityTerm: infrastructurev1.HardwareAffinityTerm{
+									LabelSelector: metav1.LabelSelector{MatchLabels: map[string]string{"rack": "1"}},
+								},
 							},
-						},
-						{
-							Weight: 10,
-							HardwareAffinityTerm: infrastructurev1.HardwareAffinityTerm{
-								LabelSelector: metav1.LabelSelector{MatchLabels: map[string]string{"room": "2"}},
+							{
+								Weight: 10,
+								HardwareAffinityTerm: infrastructurev1.HardwareAffinityTerm{
+									LabelSelector: metav1.LabelSelector{MatchLabels: map[string]string{"room": "2"}},
+								},
 							},
 						},
 					},
@@ -369,19 +371,21 @@ func Test_hardwareForMachine_overlapping_required_affinity(t *testing.T) {
 				tinkerbellMachine: &infrastructurev1.TinkerbellMachine{
 					ObjectMeta: metav1.ObjectMeta{Name: "machine", Namespace: "default"},
 					Spec: infrastructurev1.TinkerbellMachineSpec{
-						HardwareAffinity: &infrastructurev1.HardwareAffinity{
-							Required: []infrastructurev1.HardwareAffinityTerm{
-								{LabelSelector: metav1.LabelSelector{MatchLabels: map[string]string{"zone": "east"}}},
-								{LabelSelector: metav1.LabelSelector{MatchLabels: map[string]string{"rack": "1"}}},
-							},
-							Preferred: []infrastructurev1.WeightedHardwareAffinityTerm{
-								{
-									Weight:               30,
-									HardwareAffinityTerm: infrastructurev1.HardwareAffinityTerm{LabelSelector: metav1.LabelSelector{MatchLabels: map[string]string{"preference": "lower"}}},
+						TinkerbellMachineConfig: infrastructurev1.TinkerbellMachineConfig{
+							HardwareAffinity: &infrastructurev1.HardwareAffinity{
+								Required: []infrastructurev1.HardwareAffinityTerm{
+									{LabelSelector: metav1.LabelSelector{MatchLabels: map[string]string{"zone": "east"}}},
+									{LabelSelector: metav1.LabelSelector{MatchLabels: map[string]string{"rack": "1"}}},
 								},
-								{
-									Weight:               50,
-									HardwareAffinityTerm: infrastructurev1.HardwareAffinityTerm{LabelSelector: metav1.LabelSelector{MatchLabels: map[string]string{"preference": "higher"}}},
+								Preferred: []infrastructurev1.WeightedHardwareAffinityTerm{
+									{
+										Weight:               30,
+										HardwareAffinityTerm: infrastructurev1.HardwareAffinityTerm{LabelSelector: metav1.LabelSelector{MatchLabels: map[string]string{"preference": "lower"}}},
+									},
+									{
+										Weight:               50,
+										HardwareAffinityTerm: infrastructurev1.HardwareAffinityTerm{LabelSelector: metav1.LabelSelector{MatchLabels: map[string]string{"preference": "higher"}}},
+									},
 								},
 							},
 						},

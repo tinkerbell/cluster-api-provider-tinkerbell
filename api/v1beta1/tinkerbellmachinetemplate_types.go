@@ -21,6 +21,7 @@ import (
 )
 
 // TinkerbellMachineTemplateSpec defines the desired state of TinkerbellMachineTemplate.
+// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="TinkerbellMachineTemplate spec is immutable"
 type TinkerbellMachineTemplateSpec struct {
 	Template TinkerbellMachineTemplateResource `json:"template"`
 }

@@ -27,6 +27,11 @@ var (
 )
 
 const (
+	ubuntuOSDistro         = "ubuntu"
+	defaultUbuntuOSVersion = "20.04"
+)
+
+const (
 	workflowTemplate = `
 version: "0.1"
 name: {{.Name}}
@@ -155,8 +160,13 @@ func (scope *machineReconcileScope) templateExists() (bool, error) {
 	return false, nil
 }
 
+//nolint:staticcheck // Deprecated fields remain supported as aliases.
 func (scope *machineReconcileScope) clusterTemplateOverride() (string, error) {
 	switch {
+	case scope.tinkerbellCluster.Spec.TemplateInline != "":
+		return scope.tinkerbellCluster.Spec.TemplateInline, nil
+	case scope.tinkerbellCluster.Spec.TemplateRef != nil:
+		return scope.templateDataFromLocalRef(scope.tinkerbellCluster.Spec.TemplateRef.Name, "cluster templateRef")
 	case scope.tinkerbellCluster.Spec.TemplateOverride != "":
 		return scope.tinkerbellCluster.Spec.TemplateOverride, nil
 	case scope.tinkerbellCluster.Spec.TemplateOverrideRef != nil:
@@ -179,17 +189,47 @@ func (scope *machineReconcileScope) clusterTemplateOverride() (string, error) {
 	return "", nil
 }
 
-func (scope *machineReconcileScope) createTemplate(hw *tinkv1.Hardware) error {
-	if len(hw.Spec.Disks) < 1 {
-		return ErrHardwareMissingDiskConfiguration
+func (scope *machineReconcileScope) templateDataFromLocalRef(name, field string) (string, error) {
+	namespacedName := types.NamespacedName{
+		Name:      name,
+		Namespace: scope.tinkerbellNamespace(),
+	}
+	templateObject := &tinkv1.Template{}
+	if err := scope.tinkerbellClient.Get(scope.ctx, namespacedName, templateObject); err != nil {
+		return "", fmt.Errorf("failed to get Template %q referenced by %s: %w", namespacedName.String(), field, err)
+	}
+	if templateObject.Spec.Data == nil {
+		return "", fmt.Errorf("%s %q has no spec.data", field, namespacedName.String())
 	}
 
-	templateData := scope.tinkerbellMachine.Spec.TemplateOverride
+	return *templateObject.Spec.Data, nil
+}
+
+//nolint:staticcheck // Deprecated machine template aliases remain supported.
+func (scope *machineReconcileScope) machineTemplateData() (string, error) {
+	switch {
+	case scope.tinkerbellMachine.Spec.TemplateInline != "":
+		return scope.tinkerbellMachine.Spec.TemplateInline, nil
+	case scope.tinkerbellMachine.Spec.TemplateRef != nil:
+		return scope.templateDataFromLocalRef(scope.tinkerbellMachine.Spec.TemplateRef.Name, "machine templateRef")
+	case scope.tinkerbellMachine.Spec.TemplateOverride != "":
+		return scope.tinkerbellMachine.Spec.TemplateOverride, nil
+	default:
+		return "", nil
+	}
+}
+
+func (scope *machineReconcileScope) templateData(hw *tinkv1.Hardware) (string, error) {
+	templateData, err := scope.machineTemplateData()
+	if err != nil {
+		return "", err
+	}
+
 	if templateData == "" {
 		scope.log.Info("tinkerbellMachine.Spec.TemplateOverride is empty, trying from hardware annotation")
 		tmplFromAnnotation, err := scope.templateFromAnnotation(hw)
 		if err != nil {
-			return fmt.Errorf("failed to get template from hardware annotation: %w", err)
+			return "", fmt.Errorf("failed to get template from hardware annotation: %w", err)
 		}
 		templateData = tmplFromAnnotation
 	}
@@ -198,7 +238,7 @@ func (scope *machineReconcileScope) createTemplate(hw *tinkv1.Hardware) error {
 	if templateData == "" {
 		clusterData, err := scope.clusterTemplateOverride()
 		if err != nil {
-			return err
+			return "", err
 		}
 		templateData = clusterData
 	}
@@ -208,9 +248,22 @@ func (scope *machineReconcileScope) createTemplate(hw *tinkv1.Hardware) error {
 		scope.log.Info("no template override found, generating default template")
 		defaultTemplate, err := scope.generateDefaultTemplate(hw)
 		if err != nil {
-			return err
+			return "", err
 		}
 		templateData = defaultTemplate
+	}
+
+	return templateData, nil
+}
+
+func (scope *machineReconcileScope) createTemplate(hw *tinkv1.Hardware) error {
+	if len(hw.Spec.Disks) < 1 {
+		return ErrHardwareMissingDiskConfiguration
+	}
+
+	templateData, err := scope.templateData(hw)
+	if err != nil {
+		return err
 	}
 
 	templateObject := &tinkv1.Template{
@@ -344,6 +397,7 @@ func (scope *machineReconcileScope) removeTemplate() error {
 	return nil
 }
 
+//nolint:staticcheck // Image lookup fields are deprecated but remain supported by the default template.
 func (scope *machineReconcileScope) imageURL() (string, error) {
 	imageLookupFormat := scope.tinkerbellMachine.Spec.ImageLookupFormat
 	if imageLookupFormat == "" {
@@ -363,6 +417,9 @@ func (scope *machineReconcileScope) imageURL() (string, error) {
 	imageLookupOSVersion := scope.tinkerbellMachine.Spec.ImageLookupOSVersion
 	if imageLookupOSVersion == "" {
 		imageLookupOSVersion = scope.tinkerbellCluster.Spec.ImageLookupOSVersion
+		if imageLookupOSVersion == "" {
+			imageLookupOSVersion = defaultVersionForOSDistro(scope.tinkerbellCluster.Spec.ImageLookupOSDistro)
+		}
 	}
 
 	return imageURL(
@@ -372,6 +429,14 @@ func (scope *machineReconcileScope) imageURL() (string, error) {
 		imageLookupOSVersion,
 		scope.machine.Spec.Version,
 	)
+}
+
+func defaultVersionForOSDistro(distro string) string {
+	if strings.EqualFold(distro, ubuntuOSDistro) {
+		return defaultUbuntuOSVersion
+	}
+
+	return ""
 }
 
 func imageURL(imageFormat, baseRegistry, osDistro, osVersion, kubernetesVersion string) (string, error) {

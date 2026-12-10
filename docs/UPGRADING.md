@@ -87,7 +87,7 @@ upgrade requires updating the override, and the update has to be made before the
 begins. If the version changes first, new Machines can be provisioned with the old image but
 bootstrapped for the new version, and fail to join the cluster.
 
-For the same reason, a `Template` that is referenced by `templateOverrideRef` or by a Hardware
+For the same reason, a `Template` that is referenced by `templateRef` or by a Hardware
 annotation must exist whenever CAPT provisions a Machine. Deleting and recreating it during a
 rollout leaves a window in which new Machines can't be provisioned.
 
@@ -139,9 +139,9 @@ rollout.
 What needs to change depends on where the provisioning Template comes from, as described in
 [Where the New Image Comes From](#where-the-new-image-comes-from).
 
-#### Cluster or Hardware Template Override
+#### Cluster or Hardware Template
 
-A `Template` referenced by `TinkerbellCluster` `templateOverrideRef` or by the
+A `Template` referenced by `TinkerbellCluster` `templateRef` or by the
 `hardware.tinkerbell.org/capt-template-override` Hardware annotation is updated by changing the
 image URL in its `spec.data`. The Template keeps its name, so the references to it keep working:
 
@@ -172,13 +172,13 @@ spec:
           # remaining actions unchanged
 ```
 
-A Template set inline in `TinkerbellCluster` `spec.templateOverride` is updated the same way, by
+A Template set inline in `TinkerbellCluster` `spec.templateInline` is updated the same way, by
 changing the image URL in that field.
 
-#### Machine Template Override
+#### Machine Template
 
 A `TinkerbellMachineTemplate` cannot be changed, so a new one is created alongside the old one,
-here named `mycluster-control-plane-v1-36-0`, with the new image URL in its `templateOverride`:
+here named `mycluster-control-plane-v1-36-0`, with the new image URL in its `templateInline`:
 
 ```yaml
 apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
@@ -194,7 +194,7 @@ spec:
         - labelSelector:
             matchLabels:
               tinkerbell.org/role: control-plane
-      templateOverride: |
+      templateInline: |
         # same as the previous TinkerbellMachineTemplate, with IMG_URL changed to
         # ghcr.io/tinkerbell/cluster-api-provider-tinkerbell/ubuntu:2404-v1.36.0-amd64.gz
 ```
@@ -331,6 +331,33 @@ With the `v1beta1` APIs, the rollout settings are `spec.rolloutStrategy.rollingU
 a `KubeadmControlPlane` and `spec.strategy.rollingUpdate` on a `MachineDeployment`. The
 `KubeadmControlPlane` `infrastructureRef` is at `spec.machineTemplate.infrastructureRef` and uses
 `apiVersion` instead of `apiGroup`.
+
+## Deprecated API Fields
+
+The following fields remain supported but are deprecated:
+
+| Deprecated field | Replacement |
+|---|---|
+| `templateOverride` on TinkerbellMachine and TinkerbellCluster | `templateInline` |
+| `templateOverrideRef` on TinkerbellCluster | `templateRef` |
+| `imageLookupFormat`, `imageLookupBaseRegistry`, `imageLookupOSDistro`, `imageLookupOSVersion` | Used only by the built-in default Template; use `templateInline` or `templateRef` to provide a custom Template. |
+| `status.instanceStatus` | `status.state` |
+
+`templateRef` accepts a Template name only and has no namespace field. The referenced Template
+must exist in the namespace of the Hardware selected for the machine.
+
+## Provider Admission Webhooks
+
+The provider no longer installs admission webhooks or provider-specific cert-manager resources.
+Cluster API core still requires cert-manager.
+
+After upgrading, the CAPT CRDs use `spec.conversion.strategy: None`. If the old release's webhook
+configurations remain after the upgrade, remove them:
+
+```sh
+kubectl delete mutatingwebhookconfiguration capt-mutating-webhook-configuration --ignore-not-found
+kubectl delete validatingwebhookconfiguration capt-validating-webhook-configuration --ignore-not-found
+```
 
 ## Further Reading
 

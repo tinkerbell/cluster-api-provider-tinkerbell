@@ -311,6 +311,7 @@ func validCluster(name, namespace string) *clusterv1.Cluster {
 	}
 }
 
+//nolint:staticcheck // The fake client needs explicit values for fields defaulted by CRDs.
 func validTinkerbellCluster(name, namespace string) *infrastructurev1.TinkerbellCluster {
 	tinkCluster := &infrastructurev1.TinkerbellCluster{
 		ObjectMeta: metav1.ObjectMeta{
@@ -339,7 +340,9 @@ func validTinkerbellCluster(name, namespace string) *infrastructurev1.Tinkerbell
 		},
 	}
 
-	_ = tinkCluster.Default(context.TODO(), tinkCluster)
+	tinkCluster.Spec.ImageLookupFormat = "{{.BaseRegistry}}/{{.OSDistro}}-{{.OSVersion}}:{{.KubernetesVersion}}.gz"
+	tinkCluster.Spec.ImageLookupBaseRegistry = "ghcr.io/tinkerbell/cluster-api-provider-tinkerbell"
+	tinkCluster.Spec.ImageLookupOSDistro = "ubuntu"
 
 	return tinkCluster
 }

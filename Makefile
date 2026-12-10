@@ -56,7 +56,6 @@ IMAGE_NAME ?= tinkerbell/cluster-api-provider-tinkerbell
 # Allow overriding manifest generation destination directory
 MANIFEST_ROOT ?= config
 CRD_ROOT ?= $(MANIFEST_ROOT)/crd/bases
-WEBHOOK_ROOT ?= $(MANIFEST_ROOT)/webhook
 RBAC_ROOT ?= $(MANIFEST_ROOT)/rbac
 
 # Build time versioning details.
@@ -122,9 +121,7 @@ generate-manifests: tools ## Generate manifests e.g. CRD, RBAC etc.
 		paths=./api/... \
 		crd:crdVersions=v1 \
 		rbac:roleName=manager-role \
-		output:crd:dir=$(CRD_ROOT) \
-		output:webhook:dir=$(WEBHOOK_ROOT) \
-		webhook
+		output:crd:dir=$(CRD_ROOT)
 	$(CONTROLLER_GEN) \
 		paths=./controller/... \
 		output:rbac:dir=$(RBAC_ROOT) \

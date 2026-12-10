@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/healthz"
 
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
@@ -55,13 +56,11 @@ type config struct {
 	WatchNamespace                string
 	HealthAddr                    string
 	WatchFilterValue              string
-	WebhookCertDir                string
 	TinkerbellClusterConcurrency  int
 	TinkerbellMachineConcurrency  int
 	TinkerbellHardwareConcurrency int
 	TinkerbellTemplateConcurrency int
 	TinkerbellWorkflowConcurrency int
-	WebhookPort                   int
 	SyncPeriod                    time.Duration
 	LeaderElectionLeaseDuration   time.Duration
 	LeaderElectionRenewDeadline   time.Duration
@@ -136,13 +135,13 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := setupWebhooks(mgr); err != nil {
-		log.Error(err, "failed to add Tinkerbell Webhooks")
+	if err := mgr.AddHealthzCheck("ping", healthz.Ping); err != nil {
+		log.Error(err, "failed to add health check")
 		os.Exit(1)
 	}
 
-	if err := addHealthChecks(mgr); err != nil {
-		log.Error(err, "failed to add health checks")
+	if err := mgr.AddReadyzCheck("ping", healthz.Ping); err != nil {
+		log.Error(err, "failed to add readiness check")
 		os.Exit(1)
 	}
 
@@ -209,34 +208,6 @@ func (c *config) buildTinkerbellClient(ctx context.Context, setupLog logr.Logger
 	)
 	wm.SetContext(ctx)
 	return tinkerbellClientResult{Client: directClient, External: true, WatchManager: wm}, nil
-}
-
-func setupWebhooks(mgr ctrl.Manager) error {
-	if err := (&infrastructurev1.TinkerbellCluster{}).SetupWebhookWithManager(mgr); err != nil {
-		return fmt.Errorf("unable to setup TinkerbellCluster webhook:%w", err)
-	}
-
-	if err := (&infrastructurev1.TinkerbellMachine{}).SetupWebhookWithManager(mgr); err != nil {
-		return fmt.Errorf("unable to setup TinkerbellMachine webhook:%w", err)
-	}
-
-	if err := (&infrastructurev1.TinkerbellMachineTemplate{}).SetupWebhookWithManager(mgr); err != nil {
-		return fmt.Errorf("unable to setup TinkerbellMachineTemplate webhook:%w", err)
-	}
-
-	return nil
-}
-
-func addHealthChecks(mgr ctrl.Manager) error {
-	if err := mgr.AddReadyzCheck("webhook", mgr.GetWebhookServer().StartedChecker()); err != nil {
-		return fmt.Errorf("unable to create ready check: %w", err)
-	}
-
-	if err := mgr.AddHealthzCheck("webhook", mgr.GetWebhookServer().StartedChecker()); err != nil {
-		return fmt.Errorf("unable to create healthz check: %w", err)
-	}
-
-	return nil
 }
 
 func (c *config) initFlags(fs *flag.FlagSet) { //nolint:funlen
@@ -330,18 +301,6 @@ func (c *config) initFlags(fs *flag.FlagSet) { //nolint:funlen
 		"sync-period",
 		10*time.Minute,
 		"The minimum interval at which watched resources are reconciled (e.g. 15m)",
-	)
-
-	fs.IntVar(&c.WebhookPort,
-		"webhook-port",
-		9443,
-		"Webhook Server port",
-	)
-
-	fs.StringVar(&c.WebhookCertDir,
-		"webhook-cert-dir",
-		"/tmp/k8s-webhook-server/serving-certs",
-		"Webhook Server Certificate Directory, is the directory that contains the server key and certificate",
 	)
 
 	fs.StringVar(&c.HealthAddr,

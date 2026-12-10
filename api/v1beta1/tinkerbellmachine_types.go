@@ -32,8 +32,9 @@ const (
 	MachineLegacyFinalizer = "tinkerbellmachine.infrastructure.cluster.x-k8s.io"
 )
 
-// TinkerbellMachineSpec defines the desired state of TinkerbellMachine.
-type TinkerbellMachineSpec struct {
+// TinkerbellMachineConfig defines the user-configurable fields of a TinkerbellMachine.
+// +kubebuilder:validation:XValidation:rule="[has(self.templateInline), has(self.templateRef), has(self.templateOverride)].filter(x, x).size() <= 1",message="at most one of templateInline, templateRef, templateOverride may be set"
+type TinkerbellMachineConfig struct {
 	// ImageLookupFormat is the URL naming format to use for machine images when
 	// a machine does not specify. When set, this will be used for all cluster machines
 	// unless a machine specifies a different ImageLookupFormat. Supports substitutions
@@ -47,27 +48,52 @@ type TinkerbellMachineSpec struct {
 	// image format of {{.BaseRegistry}}/{{.OSDistro}}-{{.OSVersion}}:{{.KubernetesVersion}}.gz will
 	// attempt to pull the image from that location. See also: https://golang.org/pkg/text/template/
 	// +optional
+	//
+	// Deprecated: Only the built-in default template uses this field. Use TemplateInline or TemplateRef.
 	ImageLookupFormat string `json:"imageLookupFormat,omitempty"`
 
 	// ImageLookupBaseRegistry is the base Registry URL that is used for pulling images,
 	// if not set, the default will be to use ghcr.io/tinkerbell/cluster-api-provider-tinkerbell.
 	// +optional
+	//
+	// Deprecated: Only the built-in default template uses this field. Use TemplateInline or TemplateRef.
 	ImageLookupBaseRegistry string `json:"imageLookupBaseRegistry,omitempty"`
 
 	// ImageLookupOSDistro is the name of the OS distro to use when fetching machine images,
 	// if not set it will default to ubuntu.
 	// +optional
+	//
+	// Deprecated: Only the built-in default template uses this field. Use TemplateInline or TemplateRef.
 	ImageLookupOSDistro string `json:"imageLookupOSDistro,omitempty"`
 
 	// ImageLookupOSVersion is the version of the OS distribution to use when fetching machine
 	// images. If not set it will default based on ImageLookupOSDistro.
 	// +optional
+	//
+	// Deprecated: Only the built-in default template uses this field. Use TemplateInline or TemplateRef.
 	ImageLookupOSVersion string `json:"imageLookupOSVersion,omitempty"`
 
 	// TemplateOverride overrides the default Tinkerbell template used by CAPT.
 	// You can learn more about Tinkerbell templates here: https://tinkerbell.org/docs/concepts/templates/
 	// +optional
+	//
+	// Deprecated: Use TemplateInline instead.
 	TemplateOverride string `json:"templateOverride,omitempty"`
+
+	// TemplateInline is an inline Tinkerbell Template definition for this machine. It takes
+	// precedence over the template configured on the TinkerbellCluster.
+	// Mutually exclusive with TemplateRef and TemplateOverride.
+	//
+	// +optional
+	TemplateInline string `json:"templateInline,omitempty"`
+
+	// TemplateRef is the name of a Tinkerbell Template object to use for this
+	// machine. It takes precedence over the template configured on the TinkerbellCluster and
+	// resolves in the namespace of the selected Hardware.
+	// Mutually exclusive with TemplateInline and TemplateOverride.
+	//
+	// +optional
+	TemplateRef *LocalObjectRef `json:"templateRef,omitempty"`
 
 	// HardwareAffinity allows filtering for hardware.
 	// +optional
@@ -76,12 +102,18 @@ type TinkerbellMachineSpec struct {
 	// BootOptions are options that control the booting of Hardware.
 	// +optional
 	BootOptions BootOptions `json:"bootOptions,omitempty"`
+}
 
-	// Those fields are set programmatically, but they cannot be re-constructed from "state of the world", so
-	// we put them in spec instead of status.
+// TinkerbellMachineSpec defines the desired state of TinkerbellMachine.
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.hardwareName) || (has(self.hardwareName) && self.hardwareName == oldSelf.hardwareName)",message="hardwareName is immutable once set"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.providerID) || (has(self.providerID) && self.providerID == oldSelf.providerID)",message="providerID is immutable once set"
+type TinkerbellMachineSpec struct {
+	TinkerbellMachineConfig `json:",inline"`
+
+	// HardwareName is the name of the Hardware selected for this machine.
 	HardwareName string `json:"hardwareName,omitempty"`
 
-	// providerID must match the provider ID as seen on the node object corresponding to this machine.
+	// ProviderID must match the provider ID as seen on the node object corresponding to this machine.
 	// +optional
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=512
@@ -163,7 +195,14 @@ type TinkerbellMachineStatus struct {
 
 	// InstanceStatus is the status of the Tinkerbell device instance for this machine.
 	// +optional
+	//
+	// Deprecated: Use State instead.
 	InstanceStatus *TinkerbellResourceStatus `json:"instanceStatus,omitempty"`
+
+	// State is the current provisioning state of the TinkerbellMachine.
+	// +optional
+	// +kubebuilder:validation:Enum=Pending;Running;Failed;Timeout;Success
+	State TinkerbellMachineState `json:"state,omitempty"`
 
 	// TargetNamespace is the resolved namespace where Tinkerbell resources
 	// (Template, Workflow, Job) for this machine are created.
@@ -227,7 +266,7 @@ func (m *TinkerbellMachine) SetConditions(conditions []metav1.Condition) {
 // +kubebuilder:resource:path=tinkerbellmachines,scope=Namespaced,categories=cluster-api
 // +kubebuilder:storageversion
 // +kubebuilder:printcolumn:name="Cluster",type="string",JSONPath=".metadata.labels.cluster\\.x-k8s\\.io/cluster-name",description="Cluster to which this TinkerbellMachine belongs"
-// +kubebuilder:printcolumn:name="State",type="string",JSONPath=".status.instanceState",description="Tinkerbell instance state"
+// +kubebuilder:printcolumn:name="State",type="string",JSONPath=".status.state",description="Tinkerbell machine state"
 // +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.ready",description="Machine ready status"
 // +kubebuilder:printcolumn:name="InstanceID",type="string",JSONPath=".spec.providerID",description="Tinkerbell instance ID"
 // +kubebuilder:printcolumn:name="Machine",type="string",JSONPath=".metadata.ownerReferences[?(@.kind==\"Machine\")].name",description="Machine object which owns with this TinkerbellMachine"

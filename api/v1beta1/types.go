@@ -17,6 +17,8 @@ limitations under the License.
 package v1beta1
 
 // TinkerbellResourceStatus describes the status of a Tinkerbell resource.
+//
+// Deprecated: Use TinkerbellMachineState instead.
 type TinkerbellResourceStatus int
 
 //nolint:gochecknoglobals,revive
@@ -28,8 +30,31 @@ var (
 	TinkerbellResourceStatusSuccess = TinkerbellResourceStatus(4)
 )
 
-// TinkerbellMachineTemplateResource describes the data needed to create am TinkerbellMachine from a template.
+// TinkerbellMachineState describes the provisioning state of a TinkerbellMachine.
+type TinkerbellMachineState string
+
+const (
+	// TinkerbellMachineStatePending indicates that the Workflow is not created, preparing, or pending.
+	TinkerbellMachineStatePending TinkerbellMachineState = "Pending"
+	// TinkerbellMachineStateRunning indicates that the Workflow is running or post-processing.
+	TinkerbellMachineStateRunning TinkerbellMachineState = "Running"
+	// TinkerbellMachineStateFailed indicates that the Workflow failed.
+	TinkerbellMachineStateFailed TinkerbellMachineState = "Failed"
+	// TinkerbellMachineStateTimeout indicates that the Workflow timed out.
+	TinkerbellMachineStateTimeout TinkerbellMachineState = "Timeout"
+	// TinkerbellMachineStateSuccess indicates that the Workflow succeeded or Hardware is provisioned.
+	TinkerbellMachineStateSuccess TinkerbellMachineState = "Success"
+)
+
+// LocalObjectRef refers to an object in the same namespace as the selected Hardware.
+type LocalObjectRef struct {
+	// Name is the name of the object.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+}
+
+// TinkerbellMachineTemplateResource describes the data needed to create a TinkerbellMachine from a template.
 type TinkerbellMachineTemplateResource struct {
 	// Spec is the specification of the desired behavior of the machine.
-	Spec TinkerbellMachineSpec `json:"spec"`
+	Spec TinkerbellMachineConfig `json:"spec"`
 }
