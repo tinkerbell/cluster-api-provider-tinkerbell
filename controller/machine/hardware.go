@@ -245,9 +245,9 @@ func (scope *machineReconcileScope) hardwareForMachine() (*tinkv1.Hardware, erro
 	}
 
 	var matchingHardware []tinkv1.Hardware
+	seen := make(map[client.ObjectKey]struct{})
 
-	// OR all of the required terms by selecting each individually, we could end up with duplicates in matchingHardware
-	// but it doesn't matter
+	// OR all of the required terms by selecting each individually.
 	for i := range hardwareSelector.Required {
 		var matched tinkv1.HardwareList
 
@@ -268,7 +268,7 @@ func (scope *machineReconcileScope) hardwareForMachine() (*tinkv1.Hardware, erro
 			return nil, fmt.Errorf("listing hardware without owner: %w", err)
 		}
 
-		matchingHardware = append(matchingHardware, matched.Items...)
+		matchingHardware = appendUniqueHardware(matchingHardware, matched.Items, seen)
 	}
 
 	// finally sort by our preferred affinity terms
@@ -284,6 +284,18 @@ func (scope *machineReconcileScope) hardwareForMachine() (*tinkv1.Hardware, erro
 	}
 	// nothing was found
 	return nil, ErrNoHardwareAvailable
+}
+
+func appendUniqueHardware(hardware, matched []tinkv1.Hardware, seen map[client.ObjectKey]struct{}) []tinkv1.Hardware {
+	for i := range matched {
+		hw := &matched[i]
+		key := client.ObjectKeyFromObject(hw)
+		if _, ok := seen[key]; !ok {
+			seen[key] = struct{}{}
+			hardware = append(hardware, *hw)
+		}
+	}
+	return hardware
 }
 
 // assignedHardware returns hardware that is already assigned. In the event of no hardware being assigned, it returns

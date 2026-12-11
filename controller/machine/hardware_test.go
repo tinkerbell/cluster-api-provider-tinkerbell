@@ -333,3 +333,69 @@ func Test_hardwareForMachine_sums_preferred_affinity_weights(t *testing.T) {
 	g.Expect(hw.Name).To(Equal(rackAndRoom.Name),
 		"expected Hardware matching both preferred terms (weight 60) to win over Hardware matching one (weight 50)")
 }
+
+func Test_hardwareForMachine_overlapping_required_affinity(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		lower  client.ObjectKey
+		higher client.ObjectKey
+	}{
+		{
+			name:   "overlapping required terms",
+			lower:  client.ObjectKey{Namespace: "default", Name: "hw-a"},
+			higher: client.ObjectKey{Namespace: "default", Name: "hw-b"},
+		},
+		{
+			name:   "same name in different namespaces",
+			lower:  client.ObjectKey{Namespace: "a", Name: "hw"},
+			higher: client.ObjectKey{Namespace: "b", Name: "hw"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			lower := &tinkv1.Hardware{ObjectMeta: metav1.ObjectMeta{
+				Name: tt.lower.Name, Namespace: tt.lower.Namespace,
+				Labels: map[string]string{"zone": "east", "rack": "1", "preference": "lower"},
+			}}
+			higher := &tinkv1.Hardware{ObjectMeta: metav1.ObjectMeta{
+				Name: tt.higher.Name, Namespace: tt.higher.Namespace,
+				Labels: map[string]string{"zone": "east", "preference": "higher"},
+			}}
+			scope := &machineReconcileScope{
+				ctx:              context.Background(),
+				tinkerbellClient: newHardwareTestClient(g, lower, higher),
+				tinkerbellMachine: &infrastructurev1.TinkerbellMachine{
+					ObjectMeta: metav1.ObjectMeta{Name: "machine", Namespace: "default"},
+					Spec: infrastructurev1.TinkerbellMachineSpec{
+						HardwareAffinity: &infrastructurev1.HardwareAffinity{
+							Required: []infrastructurev1.HardwareAffinityTerm{
+								{LabelSelector: metav1.LabelSelector{MatchLabels: map[string]string{"zone": "east"}}},
+								{LabelSelector: metav1.LabelSelector{MatchLabels: map[string]string{"rack": "1"}}},
+							},
+							Preferred: []infrastructurev1.WeightedHardwareAffinityTerm{
+								{
+									Weight:               30,
+									HardwareAffinityTerm: infrastructurev1.HardwareAffinityTerm{LabelSelector: metav1.LabelSelector{MatchLabels: map[string]string{"preference": "lower"}}},
+								},
+								{
+									Weight:               50,
+									HardwareAffinityTerm: infrastructurev1.HardwareAffinityTerm{LabelSelector: metav1.LabelSelector{MatchLabels: map[string]string{"preference": "higher"}}},
+								},
+							},
+						},
+					},
+				},
+			}
+
+			hw, err := scope.hardwareForMachine()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(client.ObjectKeyFromObject(hw)).To(Equal(tt.higher))
+		})
+	}
+}
