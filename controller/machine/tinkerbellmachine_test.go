@@ -116,7 +116,7 @@ func validCluster(name, namespace string) *clusterv1.Cluster {
 	}
 }
 
-//nolint:unparam
+//nolint:unparam,staticcheck // The fake client needs explicit values for fields defaulted by CRDs.
 func validTinkerbellCluster(name, namespace string) *infrastructurev1.TinkerbellCluster {
 	tinkCluster := &infrastructurev1.TinkerbellCluster{
 		ObjectMeta: metav1.ObjectMeta{
@@ -145,7 +145,9 @@ func validTinkerbellCluster(name, namespace string) *infrastructurev1.Tinkerbell
 		},
 	}
 
-	_ = tinkCluster.Default(context.TODO(), tinkCluster)
+	tinkCluster.Spec.ImageLookupFormat = "{{.BaseRegistry}}/{{.OSDistro}}-{{.OSVersion}}:{{.KubernetesVersion}}.gz"
+	tinkCluster.Spec.ImageLookupBaseRegistry = "ghcr.io/tinkerbell/cluster-api-provider-tinkerbell"
+	tinkCluster.Spec.ImageLookupOSDistro = "ubuntu"
 
 	return tinkCluster
 }
@@ -414,6 +416,7 @@ func Test_Machine_reconciliation_with_available_hardware(t *testing.T) {
 
 	updatedMachine := &infrastructurev1.TinkerbellMachine{}
 	g.Expect(client.Get(ctx, namespacedName, updatedMachine)).To(Succeed())
+	g.Expect(updatedMachine.Status.State).To(Equal(infrastructurev1.TinkerbellMachineStatePending))
 
 	// From https://cluster-api.sigs.k8s.io/developer/providers/machine-infrastructure.html#normal-resource.
 	t.Run("sets_provider_id_with_selected_hardware_id", func(t *testing.T) {
@@ -638,6 +641,7 @@ func Test_Machine_reconciliation_workflow_complete(t *testing.T) {
 
 	updatedMachine := &infrastructurev1.TinkerbellMachine{}
 	g.Expect(client.Get(ctx, namespacedName, updatedMachine)).To(Succeed())
+	g.Expect(updatedMachine.Status.State).To(Equal(infrastructurev1.TinkerbellMachineStateSuccess))
 
 	// From https://cluster-api.sigs.k8s.io/developer/providers/machine-infrastructure.html#normal-resource.
 	t.Run("sets_provider_id_with_selected_hardware_id", func(t *testing.T) {
@@ -715,6 +719,7 @@ func Test_Machine_reconciliation_workflow_complete(t *testing.T) {
 	// Don't execute this test in parallel, as we reset status here.
 	t.Run("refreshes_status_when_machine_is_already_provisioned", func(t *testing.T) { //nolint:paralleltest
 		updatedMachine.Status.Addresses = nil
+		updatedMachine.Status.State = infrastructurev1.TinkerbellMachineStateFailed
 		g := NewWithT(t)
 
 		g.Expect(client.Update(context.Background(), updatedMachine)).To(Succeed())
@@ -724,7 +729,118 @@ func Test_Machine_reconciliation_workflow_complete(t *testing.T) {
 		updatedMachine = &infrastructurev1.TinkerbellMachine{}
 		g.Expect(client.Get(ctx, namespacedName, updatedMachine)).To(Succeed())
 		g.Expect(updatedMachine.Status.Addresses).NotTo(BeEmpty(), "Machine status should be updated on every reconciliation")
+		g.Expect(updatedMachine.Status.State).To(Equal(infrastructurev1.TinkerbellMachineStateSuccess))
 	})
+}
+
+func Test_Machine_reconciliation_sets_state_from_workflow(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		workflowState tinkv1.WorkflowState
+		wantState     infrastructurev1.TinkerbellMachineState
+		wantError     bool
+		initialState  infrastructurev1.TinkerbellMachineState
+	}{
+		{
+			name:          "preparing is pending",
+			workflowState: tinkv1.WorkflowStatePreparing,
+			wantState:     infrastructurev1.TinkerbellMachineStatePending,
+		},
+		{
+			name:          "pending is pending",
+			workflowState: tinkv1.WorkflowStatePending,
+			wantState:     infrastructurev1.TinkerbellMachineStatePending,
+		},
+		{
+			name:          "running is running",
+			workflowState: tinkv1.WorkflowStateRunning,
+			wantState:     infrastructurev1.TinkerbellMachineStateRunning,
+		},
+		{
+			name:          "post is running",
+			workflowState: tinkv1.WorkflowStatePost,
+			wantState:     infrastructurev1.TinkerbellMachineStateRunning,
+		},
+		{
+			name:          "failed is failed",
+			workflowState: tinkv1.WorkflowStateFailed,
+			wantState:     infrastructurev1.TinkerbellMachineStateFailed,
+			wantError:     true,
+		},
+		{
+			name:          "legacy failed is failed",
+			workflowState: tinkv1.WorkflowState("STATE_FAILED"),
+			wantState:     infrastructurev1.TinkerbellMachineStateFailed,
+			wantError:     true,
+		},
+		{
+			name:          "timeout is timeout",
+			workflowState: tinkv1.WorkflowStateTimeout,
+			wantState:     infrastructurev1.TinkerbellMachineStateTimeout,
+			wantError:     true,
+		},
+		{
+			name:          "legacy timeout is timeout",
+			workflowState: tinkv1.WorkflowState("STATE_TIMEOUT"),
+			wantState:     infrastructurev1.TinkerbellMachineStateTimeout,
+			wantError:     true,
+		},
+		{
+			name:          "success is success",
+			workflowState: tinkv1.WorkflowStateSuccess,
+			wantState:     infrastructurev1.TinkerbellMachineStateSuccess,
+		},
+		{
+			name:          "legacy success is success",
+			workflowState: tinkv1.WorkflowState("STATE_SUCCESS"),
+			wantState:     infrastructurev1.TinkerbellMachineStateSuccess,
+		},
+		{
+			name:          "unknown state is unchanged",
+			workflowState: tinkv1.WorkflowState("UNKNOWN"),
+			wantState:     infrastructurev1.TinkerbellMachineStateRunning,
+			initialState:  infrastructurev1.TinkerbellMachineStateRunning,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			hardwareUUID := uuid.New().String()
+			tinkerbellMachine := validTinkerbellMachine(tinkerbellMachineName, clusterNamespace, machineName, hardwareUUID)
+			tinkerbellMachine.Status.State = tt.initialState
+			workflow := validWorkflow(tinkerbellMachineName, clusterNamespace)
+			workflow.Status.State = tt.workflowState
+			client := kubernetesClientWithObjects(t, []runtime.Object{
+				tinkerbellMachine,
+				validCluster(clusterName, clusterNamespace),
+				validTinkerbellCluster(clusterName, clusterNamespace),
+				validHardware(hardwareName, hardwareUUID, hardwareIP),
+				validMachine(machineName, clusterNamespace, clusterName),
+				validSecret(machineName, clusterNamespace),
+				validTemplate(tinkerbellMachineName, clusterNamespace),
+				workflow,
+			})
+
+			_, err := reconcileMachineWithClient(client, tinkerbellMachineName, clusterNamespace)
+			if tt.wantError {
+				g.Expect(err).To(HaveOccurred())
+			} else {
+				g.Expect(err).NotTo(HaveOccurred())
+			}
+
+			updatedMachine := &infrastructurev1.TinkerbellMachine{}
+			g.Expect(client.Get(context.Background(), types.NamespacedName{
+				Name:      tinkerbellMachineName,
+				Namespace: clusterNamespace,
+			}, updatedMachine)).To(Succeed())
+			g.Expect(updatedMachine.Status.State).To(Equal(tt.wantState))
+		})
+	}
 }
 
 func Test_Machine_reconciliation(t *testing.T) {
@@ -1685,6 +1801,7 @@ func machineReconciliationHardwareAffinityHelper(t *testing.T, fooOptions testOp
 	g.Expect(bazMachine.Spec.HardwareName).To(Equal(bazHardwareName))
 }
 
+//nolint:staticcheck // Deprecated fields must remain functional for existing objects.
 func Test_Machine_reconciliation_uses_cluster_level_template_override(t *testing.T) {
 	t.Parallel()
 	g := NewWithT(t)
@@ -1733,6 +1850,7 @@ tasks:
 		cmp.Diff(clusterTemplateData, *template.Spec.Data))
 }
 
+//nolint:staticcheck // Deprecated fields must remain functional for existing objects.
 func Test_Machine_reconciliation_uses_cluster_level_template_override_ref(t *testing.T) {
 	t.Parallel()
 	g := NewWithT(t)
@@ -1792,6 +1910,268 @@ tasks:
 	g.Expect(*template.Spec.Data).To(Equal(refTemplateData),
 		"Expected template data to match referenced template, diff: %s",
 		cmp.Diff(refTemplateData, *template.Spec.Data))
+}
+
+func Test_Machine_reconciliation_uses_new_template_fields(t *testing.T) {
+	t.Parallel()
+
+	const (
+		hardwareNamespace = "hardware-namespace"
+		referencedData    = "referenced template data"
+		annotationData    = "hardware annotation template data"
+	)
+
+	tests := []struct {
+		name               string
+		machineInline      string
+		machineRef         bool
+		clusterInline      string
+		clusterRef         bool
+		hardwareAnnotation bool
+		wantTemplateData   string
+	}{
+		{
+			name:             "machine templateInline",
+			machineInline:    "machine inline template data",
+			wantTemplateData: "machine inline template data",
+		},
+		{
+			name:             "machine templateRef",
+			machineRef:       true,
+			wantTemplateData: referencedData,
+		},
+		{
+			name:             "cluster templateInline",
+			clusterInline:    "cluster inline template data",
+			wantTemplateData: "cluster inline template data",
+		},
+		{
+			name:             "cluster templateRef",
+			clusterRef:       true,
+			wantTemplateData: referencedData,
+		},
+		{
+			name:               "machine template takes precedence over hardware annotation",
+			machineInline:      "machine inline template data",
+			hardwareAnnotation: true,
+			wantTemplateData:   "machine inline template data",
+		},
+		{
+			name:               "hardware annotation takes precedence over cluster template",
+			clusterInline:      "cluster inline template data",
+			hardwareAnnotation: true,
+			wantTemplateData:   annotationData,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			hardwareUUID := uuid.New().String()
+			tinkerbellMachine := validTinkerbellMachine(tinkerbellMachineName, clusterNamespace, machineName, hardwareUUID)
+			tinkerbellMachine.Spec.TemplateInline = tt.machineInline
+			if tt.machineRef {
+				tinkerbellMachine.Spec.TemplateRef = &infrastructurev1.LocalObjectRef{Name: "referenced"}
+			}
+
+			tinkerbellCluster := validTinkerbellCluster(clusterName, clusterNamespace)
+			tinkerbellCluster.Spec.TemplateInline = tt.clusterInline
+			if tt.clusterRef {
+				tinkerbellCluster.Spec.TemplateRef = &infrastructurev1.LocalObjectRef{Name: "referenced"}
+			}
+
+			hardware := validHardware(hardwareName, hardwareUUID, hardwareIP)
+			hardware.Namespace = hardwareNamespace
+			if tt.hardwareAnnotation {
+				hardware.Annotations = map[string]string{
+					machine.HardwareTemplateOverrideAnnotation: "annotation-template",
+				}
+			}
+
+			objects := []runtime.Object{
+				tinkerbellMachine,
+				validCluster(clusterName, clusterNamespace),
+				tinkerbellCluster,
+				hardware,
+				validMachine(machineName, clusterNamespace, clusterName),
+				validSecret(machineName, clusterNamespace),
+			}
+			if tt.machineRef || tt.clusterRef {
+				objects = append(objects, &tinkv1.Template{
+					ObjectMeta: metav1.ObjectMeta{Name: "referenced", Namespace: hardwareNamespace},
+					Spec:       tinkv1.TemplateSpec{Data: ptr.To(referencedData)},
+				})
+			}
+			if tt.hardwareAnnotation {
+				objects = append(objects, &tinkv1.Template{
+					ObjectMeta: metav1.ObjectMeta{Name: "annotation-template", Namespace: hardwareNamespace},
+					Spec:       tinkv1.TemplateSpec{Data: ptr.To(annotationData)},
+				})
+			}
+
+			client := kubernetesClientWithObjects(t, objects)
+			_, err := reconcileMachineWithClient(client, tinkerbellMachineName, clusterNamespace)
+			g.Expect(err).NotTo(HaveOccurred())
+
+			template := &tinkv1.Template{}
+			g.Expect(client.Get(context.Background(), types.NamespacedName{
+				Name:      tinkerbellMachineName,
+				Namespace: hardwareNamespace,
+			}, template)).To(Succeed())
+			g.Expect(template.Spec.Data).NotTo(BeNil())
+			g.Expect(*template.Spec.Data).To(Equal(tt.wantTemplateData))
+		})
+	}
+}
+
+func Test_Machine_reconciliation_reports_template_ref_errors(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		machineRef     bool
+		clusterRef     bool
+		templateExists bool
+		templateData   *string
+		wantField      string
+	}{
+		{
+			name:       "missing machine template",
+			machineRef: true,
+			wantField:  "machine templateRef",
+		},
+		{
+			name:           "machine template without data",
+			machineRef:     true,
+			templateExists: true,
+			wantField:      "machine templateRef",
+		},
+		{
+			name:       "missing cluster template",
+			clusterRef: true,
+			wantField:  "cluster templateRef",
+		},
+		{
+			name:           "cluster template without data",
+			clusterRef:     true,
+			templateExists: true,
+			wantField:      "cluster templateRef",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			const hardwareNamespace = "hardware-namespace"
+			hardwareUUID := uuid.New().String()
+			tinkerbellMachine := validTinkerbellMachine(tinkerbellMachineName, clusterNamespace, machineName, hardwareUUID)
+			if tt.machineRef {
+				tinkerbellMachine.Spec.TemplateRef = &infrastructurev1.LocalObjectRef{Name: "referenced"}
+			}
+			tinkerbellCluster := validTinkerbellCluster(clusterName, clusterNamespace)
+			if tt.clusterRef {
+				tinkerbellCluster.Spec.TemplateRef = &infrastructurev1.LocalObjectRef{Name: "referenced"}
+			}
+			hardware := validHardware(hardwareName, hardwareUUID, hardwareIP)
+			hardware.Namespace = hardwareNamespace
+
+			objects := []runtime.Object{
+				tinkerbellMachine,
+				validCluster(clusterName, clusterNamespace),
+				tinkerbellCluster,
+				hardware,
+				validMachine(machineName, clusterNamespace, clusterName),
+				validSecret(machineName, clusterNamespace),
+			}
+			if tt.templateExists {
+				objects = append(objects, &tinkv1.Template{
+					ObjectMeta: metav1.ObjectMeta{Name: "referenced", Namespace: hardwareNamespace},
+					Spec:       tinkv1.TemplateSpec{Data: tt.templateData},
+				})
+			}
+
+			client := kubernetesClientWithObjects(t, objects)
+			_, err := reconcileMachineWithClient(client, tinkerbellMachineName, clusterNamespace)
+			g.Expect(err).To(HaveOccurred())
+			g.Expect(err.Error()).To(ContainSubstring(tt.wantField))
+			g.Expect(err.Error()).To(ContainSubstring("referenced"))
+		})
+	}
+}
+
+//nolint:staticcheck // Image lookup fields remain supported by the built-in default template.
+func Test_Machine_reconciliation_defaults_cluster_os_version_for_image_lookup(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name            string
+		clusterOSDistro string
+		machineOSDistro string
+		wantOSDistro    string
+		wantOSVersion   string
+	}{
+		{
+			name:            "ubuntu cluster uses its default version",
+			clusterOSDistro: "ubuntu",
+			wantOSDistro:    "ubuntu",
+			wantOSVersion:   "2004",
+		},
+		{
+			name:            "non-ubuntu cluster leaves version empty",
+			clusterOSDistro: "debian",
+			wantOSDistro:    "debian",
+		},
+		{
+			name:            "machine distro override inherits cluster default version",
+			clusterOSDistro: "ubuntu",
+			machineOSDistro: "alpine",
+			wantOSDistro:    "alpine",
+			wantOSVersion:   "2004",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			hardwareUUID := uuid.New().String()
+			tinkerbellMachine := validTinkerbellMachine(tinkerbellMachineName, clusterNamespace, machineName, hardwareUUID)
+			tinkerbellMachine.Spec.ImageLookupOSDistro = tt.machineOSDistro
+
+			tinkerbellCluster := validTinkerbellCluster(clusterName, clusterNamespace)
+			tinkerbellCluster.Spec.ImageLookupFormat = "{{.BaseRegistry}}/{{.OSDistro}}-{{.OSVersion}}:{{.KubernetesVersion}}.gz"
+			tinkerbellCluster.Spec.ImageLookupBaseRegistry = "registry.example"
+			tinkerbellCluster.Spec.ImageLookupOSDistro = tt.clusterOSDistro
+			tinkerbellCluster.Spec.ImageLookupOSVersion = ""
+
+			client := kubernetesClientWithObjects(t, []runtime.Object{
+				tinkerbellMachine,
+				validCluster(clusterName, clusterNamespace),
+				tinkerbellCluster,
+				validHardware(hardwareName, hardwareUUID, hardwareIP),
+				validMachine(machineName, clusterNamespace, clusterName),
+				validSecret(machineName, clusterNamespace),
+			})
+
+			_, err := reconcileMachineWithClient(client, tinkerbellMachineName, clusterNamespace)
+			g.Expect(err).NotTo(HaveOccurred())
+
+			template := &tinkv1.Template{}
+			g.Expect(client.Get(context.Background(), types.NamespacedName{
+				Name:      tinkerbellMachineName,
+				Namespace: clusterNamespace,
+			}, template)).To(Succeed())
+			g.Expect(template.Spec.Data).NotTo(BeNil())
+			g.Expect(*template.Spec.Data).To(ContainSubstring(
+				fmt.Sprintf("IMG_URL: registry.example/%s-%s:1.19.4.gz", tt.wantOSDistro, tt.wantOSVersion),
+			))
+		})
+	}
 }
 
 func Test_Machine_reconciliation_pausing(t *testing.T) {

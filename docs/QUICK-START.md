@@ -252,7 +252,11 @@ By default, CAPT generates a Tinkerbell Template for each machine based on the O
 `TinkerbellCluster` and `TinkerbellMachineTemplate`. For most deployments you will want to override the
 default template to control exactly which actions run during provisioning.
 
-Set the `templateOverride` field in the `TinkerbellMachineTemplate` spec with a full
+The deprecated `templateOverride` and `templateOverrideRef` fields remain supported as aliases for
+`templateInline` and `templateRef`. A `templateRef` contains only a Template name and resolves in
+the selected Hardware's namespace.
+
+Set the `templateInline` field in the `TinkerbellMachineTemplate` spec with a full
 [Tinkerbell Template](https://docs.tinkerbell.org) definition. The template supports Go template
 variables for hardware-specific values:
 
@@ -271,9 +275,9 @@ workflow creation time from the Hardware's `spec.metadata.instance.id` via the W
 When CAPT creates a Tinkerbell Template for a machine, it evaluates these sources in order
 and uses the first one found:
 
-1. **`TinkerbellMachineTemplate.spec.template.spec.templateOverride`** — machine-level override, set directly in the CAPI manifest.
+1. **`TinkerbellMachineTemplate.spec.template.spec.templateInline`** or `templateRef` — machine-level template, set directly in the CAPI manifest.
 2. **Hardware annotation `hardware.tinkerbell.org/capt-template-override`** — set the annotation value to the name of an existing `Template` resource in the same namespace as the Hardware. This enables per-hardware template overrides without changing CAPI objects.
-3. **`TinkerbellCluster.spec.templateOverride`** (or `templateOverrideRef`) — cluster-wide override applied to all machines that don't match a higher-priority source.
+3. **`TinkerbellCluster.spec.templateInline`** or `templateRef` — cluster-wide template applied to all machines that don't match a higher-priority source.
 
 Here is an example that streams an OS image to disk, configures cloud-init for the
 Tinkerbell metadata service, and kexecs into the installed OS:
@@ -294,7 +298,7 @@ spec:
         - labelSelector:
             matchLabels:
               tinkerbell.org/role: control-plane
-      templateOverride: |
+      templateInline: |
         version: "0.1"
         name: my-provisioning-template
         global_timeout: 6000

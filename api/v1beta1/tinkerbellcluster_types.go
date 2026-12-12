@@ -37,7 +37,7 @@ const (
 )
 
 // TinkerbellClusterSpec defines the desired state of TinkerbellCluster.
-// +kubebuilder:validation:XValidation:rule="!has(self.templateOverride) || !has(self.templateOverrideRef)",message="templateOverride and templateOverrideRef are mutually exclusive"
+// +kubebuilder:validation:XValidation:rule="[has(self.templateInline), has(self.templateRef), has(self.templateOverride), has(self.templateOverrideRef)].filter(x, x).size() <= 1",message="at most one of templateInline, templateRef, templateOverride, templateOverrideRef may be set"
 type TinkerbellClusterSpec struct {
 	// ControlPlaneEndpoint is the address of the cluster control plane.
 	// When not set, it is populated from the owning Cluster's spec.
@@ -61,23 +61,32 @@ type TinkerbellClusterSpec struct {
 	// image format of {{.BaseRegistry}}/{{.OSDistro}}-{{.OSVersion}}:{{.KubernetesVersion}}.gz will
 	// attempt to pull the image from that location. See also: https://golang.org/pkg/text/template/
 	// +optional
+	// +kubebuilder:default="{{.BaseRegistry}}/{{.OSDistro}}-{{.OSVersion}}:{{.KubernetesVersion}}.gz"
+	//
+	// Deprecated: Only the built-in default template uses this field. Use TemplateInline or TemplateRef.
 	ImageLookupFormat string `json:"imageLookupFormat,omitempty"`
 
 	// ImageLookupBaseRegistry is the base Registry URL that is used for pulling images,
 	// if not set, the default will be to use ghcr.io/tinkerbell/cluster-api-provider-tinkerbell.
 	// +optional
 	// +kubebuilder:default=ghcr.io/tinkerbell/cluster-api-provider-tinkerbell
+	//
+	// Deprecated: Only the built-in default template uses this field. Use TemplateInline or TemplateRef.
 	ImageLookupBaseRegistry string `json:"imageLookupBaseRegistry,omitempty"`
 
 	// ImageLookupOSDistro is the name of the OS distro to use when fetching machine images,
 	// if not set it will default to ubuntu.
 	// +optional
 	// +kubebuilder:default=ubuntu
+	//
+	// Deprecated: Only the built-in default template uses this field. Use TemplateInline or TemplateRef.
 	ImageLookupOSDistro string `json:"imageLookupOSDistro,omitempty"`
 
 	// ImageLookupOSVersion is the version of the OS distribution to use when fetching machine
 	// images. If not set it will default based on ImageLookupOSDistro.
 	// +optional
+	//
+	// Deprecated: Only the built-in default template uses this field. Use TemplateInline or TemplateRef.
 	ImageLookupOSVersion string `json:"imageLookupOSVersion,omitempty"`
 
 	// TemplateOverride overrides the default Tinkerbell template used by CAPT for all machines
@@ -85,6 +94,8 @@ type TinkerbellClusterSpec struct {
 	// Mutually exclusive with TemplateOverrideRef.
 	// You can learn more about Tinkerbell templates here: https://tinkerbell.org/docs/concepts/templates/
 	// +optional
+	//
+	// Deprecated: Use TemplateInline instead.
 	TemplateOverride string `json:"templateOverride,omitempty"`
 
 	// TemplateOverrideRef references an existing Tinkerbell Template object whose spec.data
@@ -92,7 +103,24 @@ type TinkerbellClusterSpec struct {
 	// This is used when no machine-level or hardware annotation override is set.
 	// Mutually exclusive with TemplateOverride.
 	// +optional
+	//
+	// Deprecated: Use TemplateRef instead. TemplateRef resolves only in the Hardware's namespace.
 	TemplateOverrideRef *ObjectRef `json:"templateOverrideRef,omitempty"`
+
+	// TemplateInline is an inline Tinkerbell Template definition used for machines in this cluster
+	// that do not specify a machine-level template or have a Hardware template annotation.
+	// Mutually exclusive with TemplateRef and TemplateOverride.
+	//
+	// +optional
+	TemplateInline string `json:"templateInline,omitempty"`
+
+	// TemplateRef is the name of a Tinkerbell Template object whose spec.data is used for machines
+	// in this cluster that do not specify a machine-level template or have a Hardware annotation.
+	// The Template is resolved in the namespace of the selected Hardware.
+	// Mutually exclusive with TemplateInline, TemplateOverride, and TemplateOverrideRef.
+	//
+	// +optional
+	TemplateRef *LocalObjectRef `json:"templateRef,omitempty"`
 }
 
 // TinkerbellClusterStatus defines the observed state of TinkerbellCluster.

@@ -192,6 +192,7 @@ func (scope *machineReconcileScope) reconcile(hw *tinkv1.Hardware) error { //nol
 	// If the workflow has completed the TinkerbellMachine is ready.
 	if v, found := hw.GetAnnotations()[HardwareProvisionedAnnotation]; found && v == "true" {
 		scope.log.Info("Marking TinkerbellMachine as Ready")
+		scope.tinkerbellMachine.Status.State = infrastructurev1.TinkerbellMachineStateSuccess
 		scope.tinkerbellMachine.Status.Ready = true
 		scope.tinkerbellMachine.Status.Initialization = &infrastructurev1.TinkerbellMachineInitializationStatus{
 			Provisioned: ptr.To(true),
@@ -203,6 +204,7 @@ func (scope *machineReconcileScope) reconcile(hw *tinkv1.Hardware) error { //nol
 	wf, err := scope.ensureTemplateAndWorkflow(hw)
 	if err != nil {
 		if errors.Is(err, &errRequeueRequested{}) {
+			scope.tinkerbellMachine.Status.State = infrastructurev1.TinkerbellMachineStatePending
 			return nil
 		}
 
@@ -212,13 +214,20 @@ func (scope *machineReconcileScope) reconcile(hw *tinkv1.Hardware) error { //nol
 	// STATE_* is needed for Helm charts <= 0.6.2
 	switch wf.Status.State {
 	case tinkv1.WorkflowStateFailed, tinkv1.WorkflowState("STATE_FAILED"):
+		scope.tinkerbellMachine.Status.State = infrastructurev1.TinkerbellMachineStateFailed
 		return errWorkflowFailed
 	case tinkv1.WorkflowStateTimeout, tinkv1.WorkflowState("STATE_TIMEOUT"):
+		scope.tinkerbellMachine.Status.State = infrastructurev1.TinkerbellMachineStateTimeout
 		return errWorkflowTimeout
-	case tinkv1.WorkflowStatePreparing, tinkv1.WorkflowStatePending, tinkv1.WorkflowStateRunning, tinkv1.WorkflowStatePost:
+	case tinkv1.WorkflowStatePreparing, tinkv1.WorkflowStatePending:
+		scope.tinkerbellMachine.Status.State = infrastructurev1.TinkerbellMachineStatePending
+		return nil
+	case tinkv1.WorkflowStateRunning, tinkv1.WorkflowStatePost:
+		scope.tinkerbellMachine.Status.State = infrastructurev1.TinkerbellMachineStateRunning
 		return nil
 	case tinkv1.WorkflowStateSuccess, tinkv1.WorkflowState("STATE_SUCCESS"):
 		scope.log.Info("Marking TinkerbellMachine as Ready")
+		scope.tinkerbellMachine.Status.State = infrastructurev1.TinkerbellMachineStateSuccess
 		scope.tinkerbellMachine.Status.Ready = true
 		scope.tinkerbellMachine.Status.Initialization = &infrastructurev1.TinkerbellMachineInitializationStatus{
 			Provisioned: ptr.To(true),
