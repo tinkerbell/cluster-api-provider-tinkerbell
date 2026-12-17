@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -85,6 +86,7 @@ type machineReconcileScope struct {
 	machine              *clusterv1.Machine
 	tinkerbellCluster    *infrastructurev1.TinkerbellCluster
 	bootstrapCloudConfig string
+	workflow             *tinkv1.Workflow
 
 	// Tinkerbell cluster fields — in local mode tinkerbellClient == client;
 	// in external mode it targets a separate Tinkerbell cluster.
@@ -115,13 +117,24 @@ func (scope *machineReconcileScope) isExternal() bool {
 
 // tinkerbellNamespace returns the namespace on the Tinkerbell cluster where
 // resources (Template, Workflow, Job) should be created or looked up.
-// The value is persisted in Status.TargetNamespace during ensureHardware and
-// must be set before this method is called.
+// The status value is normally authoritative; ProviderID recovers it after a cluster move.
 func (scope *machineReconcileScope) tinkerbellNamespace() string {
-	return scope.tinkerbellMachine.Status.TargetNamespace
+	if namespace := scope.tinkerbellMachine.Status.TargetNamespace; namespace != "" {
+		return namespace
+	}
+
+	scheme, location, ok := strings.Cut(scope.tinkerbellMachine.Spec.ProviderID, "://")
+	if ok && scheme == ProviderIDScheme {
+		namespace, _, found := strings.Cut(location, "/")
+		if found && namespace != "" {
+			return namespace
+		}
+	}
+
+	return scope.tinkerbellMachine.Namespace
 }
 
-// setResourceOwnership configures ownership on obj.
+// setResourceOwnership configures ownership on objects.
 //
 // Labels (LabelMachineName + LabelMachineNamespace) are always set so that
 // label-based watches and cleanup work regardless of namespace placement.
@@ -187,6 +200,8 @@ func (scope *machineReconcileScope) Reconcile() error {
 	// Deferred after the finalizer, so it runs first and the patch above persists it.
 	defer scope.setReadyCondition()
 
+	scope.ensurePhase()
+
 	hw, err := scope.ensureHardware()
 	if err != nil {
 		return fmt.Errorf("failed to ensure hardware: %w", err)
@@ -199,6 +214,7 @@ func (scope *machineReconcileScope) reconcile(hw *tinkv1.Hardware) error { //nol
 	// If the workflow has completed the TinkerbellMachine is ready.
 	if v, found := hw.GetAnnotations()[HardwareProvisionedAnnotation]; found && v == "true" {
 		scope.log.Info("Marking TinkerbellMachine as Ready")
+		scope.tinkerbellMachine.Status.Phase = infrastructurev1.TinkerbellMachinePhaseProvisioned
 		scope.tinkerbellMachine.Status.Ready = true
 		scope.tinkerbellMachine.Status.Initialization = &infrastructurev1.TinkerbellMachineInitializationStatus{
 			Provisioned: ptr.To(true),
@@ -207,25 +223,38 @@ func (scope *machineReconcileScope) reconcile(hw *tinkv1.Hardware) error { //nol
 		return nil
 	}
 
+	if scope.tinkerbellMachine.Status.Phase == "" {
+		scope.tinkerbellMachine.Status.Phase = infrastructurev1.TinkerbellMachinePhasePending
+	}
+
 	wf, err := scope.ensureTemplateAndWorkflow(hw)
 	if err != nil {
 		if errors.Is(err, &errRequeueRequested{}) {
+			scope.tinkerbellMachine.Status.Phase = infrastructurev1.TinkerbellMachinePhasePending
 			return nil
 		}
 
 		return fmt.Errorf("ensure template and workflow returned: %w", err)
 	}
+	scope.workflow = wf
 
 	// STATE_* is needed for Helm charts <= 0.6.2
 	switch wf.Status.State {
 	case tinkv1.WorkflowStateFailed, tinkv1.WorkflowState("STATE_FAILED"):
+		scope.tinkerbellMachine.Status.Phase = infrastructurev1.TinkerbellMachinePhaseFailed
 		return errWorkflowFailed
 	case tinkv1.WorkflowStateTimeout, tinkv1.WorkflowState("STATE_TIMEOUT"):
+		scope.tinkerbellMachine.Status.Phase = infrastructurev1.TinkerbellMachinePhaseFailed
 		return errWorkflowTimeout
-	case tinkv1.WorkflowStatePreparing, tinkv1.WorkflowStatePending, tinkv1.WorkflowStateRunning, tinkv1.WorkflowStatePost:
+	case tinkv1.WorkflowStatePreparing, tinkv1.WorkflowStatePending, tinkv1.WorkflowState("STATE_PENDING"):
+		scope.tinkerbellMachine.Status.Phase = infrastructurev1.TinkerbellMachinePhasePending
+		return nil
+	case tinkv1.WorkflowStateRunning, tinkv1.WorkflowStatePost, tinkv1.WorkflowState("STATE_RUNNING"):
+		scope.tinkerbellMachine.Status.Phase = infrastructurev1.TinkerbellMachinePhaseProvisioning
 		return nil
 	case tinkv1.WorkflowStateSuccess, tinkv1.WorkflowState("STATE_SUCCESS"):
 		scope.log.Info("Marking TinkerbellMachine as Ready")
+		scope.tinkerbellMachine.Status.Phase = infrastructurev1.TinkerbellMachinePhaseProvisioned
 		scope.tinkerbellMachine.Status.Ready = true
 		scope.tinkerbellMachine.Status.Initialization = &infrastructurev1.TinkerbellMachineInitializationStatus{
 			Provisioned: ptr.To(true),
@@ -279,13 +308,6 @@ func (scope *machineReconcileScope) MachineScheduledForDeletion() bool {
 // DeleteMachineWithDependencies removes template and workflow objects associated with given machine.
 func (scope *machineReconcileScope) DeleteMachineWithDependencies() error { //nolint:cyclop
 	scope.log.Info("Removing machine", "hardwareName", scope.tinkerbellMachine.Spec.HardwareName)
-
-	// If TargetNamespace was never persisted (e.g. the machine was deleted
-	// before hardware selection completed), fall back to the machine's own
-	// namespace so that cleanup lookups have a valid namespace.
-	if scope.tinkerbellMachine.Status.TargetNamespace == "" {
-		scope.tinkerbellMachine.Status.TargetNamespace = scope.tinkerbellMachine.Namespace
-	}
 
 	// Fetch hw for the machine.
 	hw := &tinkv1.Hardware{}

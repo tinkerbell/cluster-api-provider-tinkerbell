@@ -16,20 +16,48 @@ limitations under the License.
 
 package v1beta1
 
-// TinkerbellResourceStatus describes the status of a Tinkerbell resource.
-type TinkerbellResourceStatus int
+// TinkerbellMachinePhase describes the provisioning phase of a TinkerbellMachine.
+type TinkerbellMachinePhase string
 
-//nolint:gochecknoglobals,revive
-var (
-	TinkerbellResourceStatusPending = TinkerbellResourceStatus(0)
-	TinkerbellResourceStatusRunning = TinkerbellResourceStatus(1)
-	TinkerbellResourceStatusFailed  = TinkerbellResourceStatus(2)
-	TinkerbellResourceStatusTimeout = TinkerbellResourceStatus(3)
-	TinkerbellResourceStatusSuccess = TinkerbellResourceStatus(4)
+const (
+	// TinkerbellMachinePhasePending indicates that the Workflow is not created, preparing, or pending.
+	TinkerbellMachinePhasePending TinkerbellMachinePhase = "Pending"
+	// TinkerbellMachinePhaseProvisioning indicates that the Workflow is running or post-processing.
+	TinkerbellMachinePhaseProvisioning TinkerbellMachinePhase = "Provisioning"
+	// TinkerbellMachinePhaseFailed indicates that the Workflow failed or timed out.
+	TinkerbellMachinePhaseFailed TinkerbellMachinePhase = "Failed"
+	// TinkerbellMachinePhaseProvisioned indicates that the Workflow succeeded or Hardware is provisioned.
+	TinkerbellMachinePhaseProvisioned TinkerbellMachinePhase = "Provisioned"
 )
 
-// TinkerbellMachineTemplateResource describes the data needed to create am TinkerbellMachine from a template.
+// LocalObjectRef refers to an object in the same namespace as the selected Hardware.
+type LocalObjectRef struct {
+	// Name is the name of the object.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	Name string `json:"name"`
+}
+
+// TinkerbellMachineTemplateResource describes the data needed to create a TinkerbellMachine from a template.
 type TinkerbellMachineTemplateResource struct {
 	// Spec is the specification of the desired behavior of the machine.
-	Spec TinkerbellMachineSpec `json:"spec"`
+	Spec TinkerbellMachineTemplateConfig `json:"spec"`
+}
+
+// TinkerbellMachineTemplateConfig defines the machine configuration used by a TinkerbellMachineTemplate.
+// HardwareName and ProviderID remain in the schema so the admission webhook can reject them instead
+// of the API server silently pruning them.
+type TinkerbellMachineTemplateConfig struct {
+	TinkerbellMachineConfig `json:",inline"`
+
+	// HardwareName must not be set in a template.
+	// +optional
+	HardwareName string `json:"hardwareName,omitempty"`
+
+	// ProviderID must not be set in a template.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	ProviderID string `json:"providerID,omitempty"`
 }

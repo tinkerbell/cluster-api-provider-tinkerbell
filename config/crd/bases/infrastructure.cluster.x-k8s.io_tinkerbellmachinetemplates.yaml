@@ -45,7 +45,7 @@ spec:
             properties:
               template:
                 description: TinkerbellMachineTemplateResource describes the data
-                  needed to create am TinkerbellMachine from a template.
+                  needed to create a TinkerbellMachine from a template.
                 properties:
                   spec:
                     description: Spec is the specification of the desired behavior
@@ -672,22 +672,21 @@ spec:
                             type: array
                         type: object
                       hardwareName:
-                        description: |-
-                          Those fields are set programmatically, but they cannot be re-constructed from "state of the world", so
-                          we put them in spec instead of status.
+                        description: HardwareName must not be set in a template.
                         type: string
                       imageLookupBaseRegistry:
                         description: |-
                           ImageLookupBaseRegistry is the base Registry URL that is used for pulling images,
                           if not set, the default will be to use ghcr.io/tinkerbell/cluster-api-provider-tinkerbell.
+
+                          Deprecated: Only the built-in default template uses this field. Use TemplateInline or TemplateRef.
                         type: string
                       imageLookupFormat:
                         description: |-
-                          ImageLookupFormat is the URL naming format to use for machine images when
-                          a machine does not specify. When set, this will be used for all cluster machines
-                          unless a machine specifies a different ImageLookupFormat. Supports substitutions
+                          ImageLookupFormat is the URL naming format for machine images used by the built-in
+                          default template. When unset, the cluster's format is used. Supports substitutions
                           for {{.BaseRegistry}}, {{.OSDistro}}, {{.OSVersion}} and {{.KubernetesVersion}} with
-                          the basse URL, OS distribution, OS version, and kubernetes version, respectively.
+                          the base URL, OS distribution, OS version, and kubernetes version, respectively.
                           BaseRegistry will be the value in ImageLookupBaseRegistry or ghcr.io/tinkerbell/cluster-api-provider-tinkerbell
                           (the default), OSDistro will be the value in ImageLookupOSDistro or ubuntu (the default),
                           OSVersion will be the value in ImageLookupOSVersion or default based on the OSDistro
@@ -695,29 +694,67 @@ spec:
                           kubernetes/release: v1.13.0, v1.12.5-mybuild.1, or v1.17.3. For example, the default
                           image format of {{.BaseRegistry}}/{{.OSDistro}}-{{.OSVersion}}:{{.KubernetesVersion}}.gz will
                           attempt to pull the image from that location. See also: https://golang.org/pkg/text/template/
+
+                          Deprecated: Only the built-in default template uses this field. Use TemplateInline or TemplateRef.
                         type: string
                       imageLookupOSDistro:
                         description: |-
                           ImageLookupOSDistro is the name of the OS distro to use when fetching machine images,
                           if not set it will default to ubuntu.
+
+                          Deprecated: Only the built-in default template uses this field. Use TemplateInline or TemplateRef.
                         type: string
                       imageLookupOSVersion:
                         description: |-
                           ImageLookupOSVersion is the version of the OS distribution to use when fetching machine
                           images. If not set it will default based on ImageLookupOSDistro.
+
+                          Deprecated: Only the built-in default template uses this field. Use TemplateInline or TemplateRef.
                         type: string
                       providerID:
-                        description: providerID must match the provider ID as seen
-                          on the node object corresponding to this machine.
+                        description: ProviderID must not be set in a template.
                         maxLength: 512
+                        minLength: 1
+                        type: string
+                      templateInline:
+                        description: |-
+                          TemplateInline is an inline Tinkerbell Template definition for this machine. It is used
+                          when the selected Hardware has no template annotation, before the cluster's template.
+                          Mutually exclusive with TemplateRef and TemplateOverride.
+                        maxLength: 65536
                         minLength: 1
                         type: string
                       templateOverride:
                         description: |-
-                          TemplateOverride overrides the default Tinkerbell template used by CAPT.
+                          TemplateOverride selects a Tinkerbell template for this machine when its Hardware has
+                          no template annotation. Mutually exclusive with TemplateInline and TemplateRef.
                           You can learn more about Tinkerbell templates here: https://tinkerbell.org/docs/concepts/templates/
+
+                          Deprecated: Use TemplateInline instead.
                         type: string
+                      templateRef:
+                        description: |-
+                          TemplateRef is the name of a Tinkerbell Template object to use for this
+                          machine. It is used when the selected Hardware has no template annotation, before the
+                          cluster's template, and resolves in the namespace of the selected Hardware.
+                          Mutually exclusive with TemplateInline and TemplateOverride.
+                        properties:
+                          name:
+                            description: Name is the name of the object.
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                            type: string
+                        required:
+                        - name
+                        type: object
                     type: object
+                    x-kubernetes-validations:
+                    - message: at most one of templateInline, templateRef, or templateOverride
+                        may be set
+                      rule: '(has(self.templateInline) ? 1 : 0) + (has(self.templateRef)
+                        ? 1 : 0) + (self.?templateOverride.orValue("") != "" ? 1 :
+                        0) <= 1'
                 required:
                 - spec
                 type: object
