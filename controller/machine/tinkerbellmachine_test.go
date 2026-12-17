@@ -36,6 +36,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	rufiov1 "github.com/tinkerbell/tinkerbell/api/v1alpha1/bmc"
 	tinkv1 "github.com/tinkerbell/tinkerbell/api/v1alpha1/tinkerbell"
@@ -229,7 +230,7 @@ func validHardware(name, uuid, ip string, options ...testOptions) *tinkv1.Hardwa
 	return hw
 }
 
-func validTemplate(name, namespace string) *tinkv1.Template {
+func validTemplate(name, namespace string) *tinkv1.Template { //nolint:unparam // this is harmless
 	tmpl := `version: "0.1"
 name: ubuntu_provisioning
 global_timeout: 6000
@@ -256,7 +257,7 @@ tasks:
 	}
 }
 
-func validWorkflow(name, namespace string) *tinkv1.Workflow {
+func validWorkflow(name, namespace string) *tinkv1.Workflow { //nolint:unparam // this is harmless
 	return &tinkv1.Workflow{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
@@ -373,9 +374,14 @@ func Test_Machine_reconciliation_with_available_hardware(t *testing.T) {
 		t.Parallel()
 		g := NewWithT(t)
 
-		template := &tinkv1.Template{}
+		workflow := &tinkv1.Workflow{}
+		g.Expect(client.Get(ctx, globalResourceName, workflow)).To(Succeed(), "Expected workflow to be created")
 
-		g.Expect(client.Get(ctx, globalResourceName, template)).To(Succeed(), "Expected template to be created")
+		template := &tinkv1.Template{}
+		g.Expect(client.Get(ctx, types.NamespacedName{
+			Name:      workflow.Spec.TemplateRef,
+			Namespace: clusterNamespace,
+		}, template)).To(Succeed(), "Expected template to be created")
 
 		// Owner reference is required to make use of Kubernetes GC for removing dependent objects, so if
 		// machine gets force-removed, template will be cleaned up.
@@ -416,6 +422,7 @@ func Test_Machine_reconciliation_with_available_hardware(t *testing.T) {
 
 	updatedMachine := &infrastructurev1.TinkerbellMachine{}
 	g.Expect(client.Get(ctx, namespacedName, updatedMachine)).To(Succeed())
+	g.Expect(updatedMachine.Status.Phase).To(Equal(infrastructurev1.TinkerbellMachinePhasePending))
 
 	// From https://cluster-api.sigs.k8s.io/developer/providers/machine-infrastructure.html#normal-resource.
 	t.Run("sets_provider_id_with_selected_hardware_id", func(t *testing.T) {
@@ -640,6 +647,7 @@ func Test_Machine_reconciliation_workflow_complete(t *testing.T) {
 
 	updatedMachine := &infrastructurev1.TinkerbellMachine{}
 	g.Expect(client.Get(ctx, namespacedName, updatedMachine)).To(Succeed())
+	g.Expect(updatedMachine.Status.Phase).To(Equal(infrastructurev1.TinkerbellMachinePhaseProvisioned))
 
 	// From https://cluster-api.sigs.k8s.io/developer/providers/machine-infrastructure.html#normal-resource.
 	t.Run("sets_provider_id_with_selected_hardware_id", func(t *testing.T) {
@@ -717,6 +725,7 @@ func Test_Machine_reconciliation_workflow_complete(t *testing.T) {
 	// Don't execute this test in parallel, as we reset status here.
 	t.Run("refreshes_status_when_machine_is_already_provisioned", func(t *testing.T) { //nolint:paralleltest
 		updatedMachine.Status.Addresses = nil
+		updatedMachine.Status.Phase = infrastructurev1.TinkerbellMachinePhaseFailed
 		g := NewWithT(t)
 
 		g.Expect(client.Update(context.Background(), updatedMachine)).To(Succeed())
@@ -726,7 +735,191 @@ func Test_Machine_reconciliation_workflow_complete(t *testing.T) {
 		updatedMachine = &infrastructurev1.TinkerbellMachine{}
 		g.Expect(client.Get(ctx, namespacedName, updatedMachine)).To(Succeed())
 		g.Expect(updatedMachine.Status.Addresses).NotTo(BeEmpty(), "Machine status should be updated on every reconciliation")
+		g.Expect(updatedMachine.Status.Phase).To(Equal(infrastructurev1.TinkerbellMachinePhaseProvisioned))
 	})
+}
+
+func Test_Machine_reconciliation_sets_phase_from_workflow(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		workflowState tinkv1.WorkflowState
+		wantPhase     infrastructurev1.TinkerbellMachinePhase
+		wantReason    string
+		wantError     bool
+		initialPhase  infrastructurev1.TinkerbellMachinePhase
+	}{
+		{
+			name:          "preparing is pending",
+			workflowState: tinkv1.WorkflowStatePreparing,
+			wantPhase:     infrastructurev1.TinkerbellMachinePhasePending,
+			wantReason:    machine.TinkerbellMachineWorkflowPendingReason,
+		},
+		{
+			name:          "pending is pending",
+			workflowState: tinkv1.WorkflowStatePending,
+			wantPhase:     infrastructurev1.TinkerbellMachinePhasePending,
+			wantReason:    machine.TinkerbellMachineWorkflowPendingReason,
+		},
+		{
+			name:          "legacy pending is pending",
+			workflowState: tinkv1.WorkflowState("STATE_PENDING"),
+			wantPhase:     infrastructurev1.TinkerbellMachinePhasePending,
+			wantReason:    machine.TinkerbellMachineWorkflowPendingReason,
+			initialPhase:  infrastructurev1.TinkerbellMachinePhaseProvisioning,
+		},
+		{
+			name:          "running is provisioning",
+			workflowState: tinkv1.WorkflowStateRunning,
+			wantPhase:     infrastructurev1.TinkerbellMachinePhaseProvisioning,
+			wantReason:    machine.TinkerbellMachineWorkflowRunningReason,
+		},
+		{
+			name:          "legacy running is provisioning",
+			workflowState: tinkv1.WorkflowState("STATE_RUNNING"),
+			wantPhase:     infrastructurev1.TinkerbellMachinePhaseProvisioning,
+			wantReason:    machine.TinkerbellMachineWorkflowRunningReason,
+			initialPhase:  infrastructurev1.TinkerbellMachinePhasePending,
+		},
+		{
+			name:          "post is provisioning",
+			workflowState: tinkv1.WorkflowStatePost,
+			wantPhase:     infrastructurev1.TinkerbellMachinePhaseProvisioning,
+			wantReason:    machine.TinkerbellMachineWorkflowRunningReason,
+		},
+		{
+			name:          "failed is failed",
+			workflowState: tinkv1.WorkflowStateFailed,
+			wantPhase:     infrastructurev1.TinkerbellMachinePhaseFailed,
+			wantReason:    machine.TinkerbellMachineWorkflowFailedReason,
+			wantError:     true,
+		},
+		{
+			name:          "legacy failed is failed",
+			workflowState: tinkv1.WorkflowState("STATE_FAILED"),
+			wantPhase:     infrastructurev1.TinkerbellMachinePhaseFailed,
+			wantReason:    machine.TinkerbellMachineWorkflowFailedReason,
+			wantError:     true,
+		},
+		{
+			name:          "timeout is failed",
+			workflowState: tinkv1.WorkflowStateTimeout,
+			wantPhase:     infrastructurev1.TinkerbellMachinePhaseFailed,
+			wantReason:    machine.TinkerbellMachineWorkflowTimeoutReason,
+			wantError:     true,
+		},
+		{
+			name:          "legacy timeout is failed",
+			workflowState: tinkv1.WorkflowState("STATE_TIMEOUT"),
+			wantPhase:     infrastructurev1.TinkerbellMachinePhaseFailed,
+			wantReason:    machine.TinkerbellMachineWorkflowTimeoutReason,
+			wantError:     true,
+		},
+		{
+			name:          "success is provisioned",
+			workflowState: tinkv1.WorkflowStateSuccess,
+			wantPhase:     infrastructurev1.TinkerbellMachinePhaseProvisioned,
+			wantReason:    machine.TinkerbellMachineReadyReason,
+		},
+		{
+			name:          "legacy success is provisioned",
+			workflowState: tinkv1.WorkflowState("STATE_SUCCESS"),
+			wantPhase:     infrastructurev1.TinkerbellMachinePhaseProvisioned,
+			wantReason:    machine.TinkerbellMachineReadyReason,
+		},
+		{
+			name:          "unknown state is unchanged",
+			workflowState: tinkv1.WorkflowState("UNKNOWN"),
+			wantPhase:     infrastructurev1.TinkerbellMachinePhaseProvisioning,
+			wantReason:    machine.TinkerbellMachineNotProvisionedReason,
+			initialPhase:  infrastructurev1.TinkerbellMachinePhaseProvisioning,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			hardwareUUID := uuid.New().String()
+			tinkerbellMachine := validTinkerbellMachine(tinkerbellMachineName, clusterNamespace, machineName, hardwareUUID)
+			tinkerbellMachine.Status.Phase = tt.initialPhase
+			workflow := validWorkflow(tinkerbellMachineName, clusterNamespace)
+			workflow.Status.State = tt.workflowState
+			client := kubernetesClientWithObjects(t, []runtime.Object{
+				tinkerbellMachine,
+				validCluster(clusterName, clusterNamespace),
+				validTinkerbellCluster(clusterName, clusterNamespace),
+				validHardware(hardwareName, hardwareUUID, hardwareIP),
+				validMachine(machineName, clusterNamespace, clusterName),
+				validSecret(machineName, clusterNamespace),
+				validTemplate(tinkerbellMachineName, clusterNamespace),
+				workflow,
+			})
+
+			_, err := reconcileMachineWithClient(client, tinkerbellMachineName, clusterNamespace)
+			if tt.wantError {
+				g.Expect(err).To(HaveOccurred())
+			} else {
+				g.Expect(err).NotTo(HaveOccurred())
+			}
+
+			updatedMachine := &infrastructurev1.TinkerbellMachine{}
+			g.Expect(client.Get(context.Background(), types.NamespacedName{
+				Name:      tinkerbellMachineName,
+				Namespace: clusterNamespace,
+			}, updatedMachine)).To(Succeed())
+			g.Expect(updatedMachine.Status.Phase).To(Equal(tt.wantPhase))
+			ready := findCondition(updatedMachine.GetConditions(), clusterv1.ReadyCondition)
+			g.Expect(ready).NotTo(BeNil())
+			g.Expect(ready.Reason).To(Equal(tt.wantReason))
+			if tt.wantPhase == infrastructurev1.TinkerbellMachinePhaseProvisioned {
+				g.Expect(ready.Status).To(Equal(metav1.ConditionTrue))
+			} else {
+				g.Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+			}
+		})
+	}
+}
+
+func Test_Machine_workflow_condition_updates_on_retry(t *testing.T) {
+	t.Parallel()
+	g := NewWithT(t)
+	ctx := context.Background()
+	hardwareUUID := uuid.NewString()
+	workflow := validWorkflow(tinkerbellMachineName, clusterNamespace)
+	workflow.Status.State = tinkv1.WorkflowStateTimeout
+	c := kubernetesClientWithObjects(t, []runtime.Object{
+		validTinkerbellMachine(tinkerbellMachineName, clusterNamespace, machineName, hardwareUUID),
+		validCluster(clusterName, clusterNamespace),
+		validTinkerbellCluster(clusterName, clusterNamespace),
+		validHardware(hardwareName, hardwareUUID, hardwareIP),
+		validMachine(machineName, clusterNamespace, clusterName),
+		validSecret(machineName, clusterNamespace),
+		validTemplate(tinkerbellMachineName, clusterNamespace),
+		workflow,
+	})
+
+	_, err := reconcileMachineWithClient(c, tinkerbellMachineName, clusterNamespace)
+	g.Expect(err).To(HaveOccurred())
+	tm := getTinkerbellMachine(t, c)
+	g.Expect(tm.Status.Phase).To(Equal(infrastructurev1.TinkerbellMachinePhaseFailed))
+	g.Expect(findCondition(tm.GetConditions(), clusterv1.ReadyCondition).Reason).
+		To(Equal(machine.TinkerbellMachineWorkflowTimeoutReason))
+
+	key := types.NamespacedName{Name: tinkerbellMachineName, Namespace: clusterNamespace}
+	g.Expect(c.Get(ctx, key, workflow)).To(Succeed())
+	workflow.Status.State = tinkv1.WorkflowStateRunning
+	g.Expect(c.Update(ctx, workflow)).To(Succeed())
+
+	_, err = reconcileMachineWithClient(c, tinkerbellMachineName, clusterNamespace)
+	g.Expect(err).NotTo(HaveOccurred())
+	tm = getTinkerbellMachine(t, c)
+	g.Expect(tm.Status.Phase).To(Equal(infrastructurev1.TinkerbellMachinePhaseProvisioning))
+	ready := findCondition(tm.GetConditions(), clusterv1.ReadyCondition)
+	g.Expect(ready.Reason).To(Equal(machine.TinkerbellMachineWorkflowRunningReason))
+	g.Expect(ready.Status).To(Equal(metav1.ConditionFalse))
 }
 
 func Test_Machine_reconciliation(t *testing.T) {
@@ -964,6 +1157,19 @@ func machineReconciliationIsRequeuedWhenTinkerbellMachineObjectIsMissing(t *test
 	g.Expect(result.IsZero()).To(BeTrue(), "Expected no requeue to be requested")
 }
 
+func expectPendingWithReadyReason(t *testing.T, c client.Client, reason string) {
+	t.Helper()
+	g := NewWithT(t)
+
+	tm := getTinkerbellMachine(t, c)
+	g.Expect(tm.Status.Phase).To(Equal(infrastructurev1.TinkerbellMachinePhasePending))
+
+	ready := findCondition(tm.GetConditions(), clusterv1.ReadyCondition)
+	g.Expect(ready).NotTo(BeNil())
+	g.Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(ready.Reason).To(Equal(reason))
+}
+
 func machineReconciliationIsRequeuedWhenTinkerbellMachineHasNoOwnerSet(t *testing.T) {
 	t.Parallel()
 	g := NewWithT(t)
@@ -985,6 +1191,7 @@ func machineReconciliationIsRequeuedWhenTinkerbellMachineHasNoOwnerSet(t *testin
 	result, err := reconcileMachineWithClient(client, tinkerbellMachineName, clusterNamespace)
 	g.Expect(err).NotTo(HaveOccurred(), "Reconciling when machine object does not exist should not return error")
 	g.Expect(result.IsZero()).To(BeTrue(), "Expected no requeue to be requested")
+	expectPendingWithReadyReason(t, client, machine.TinkerbellMachineWaitingForOwnerMachineReason)
 }
 
 func machineReconciliationIsRequeuedWhenBootstrapSecretIsNotReady(t *testing.T) {
@@ -1009,6 +1216,7 @@ func machineReconciliationIsRequeuedWhenBootstrapSecretIsNotReady(t *testing.T) 
 	result, err := reconcileMachineWithClient(client, tinkerbellMachineName, clusterNamespace)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(result.IsZero()).To(BeTrue(), "Expected no requeue to be requested")
+	expectPendingWithReadyReason(t, client, machine.TinkerbellMachineWaitingForBootstrapDataReason)
 }
 
 func machineReconciliationIsRequeuedWhenClusterInfrastructureIsNotReady(t *testing.T) {
@@ -1034,6 +1242,7 @@ func machineReconciliationIsRequeuedWhenClusterInfrastructureIsNotReady(t *testi
 	result, err := reconcileMachineWithClient(client, tinkerbellMachineName, clusterNamespace)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(result.IsZero()).To(BeTrue(), "Expected no requeue to be requested")
+	expectPendingWithReadyReason(t, client, machine.TinkerbellMachineWaitingForClusterInfrastructureReason)
 }
 
 // machineReconciliationProceedsWhenClusterReadyButInitializationNil verifies that
@@ -1688,6 +1897,7 @@ func machineReconciliationHardwareAffinityHelper(t *testing.T, fooOptions testOp
 	g.Expect(bazMachine.Spec.HardwareName).To(Equal(bazHardwareName))
 }
 
+//nolint:staticcheck // Deprecated fields must remain functional for existing objects.
 func Test_Machine_reconciliation_uses_cluster_level_template_override(t *testing.T) {
 	t.Parallel()
 	g := NewWithT(t)
@@ -1725,8 +1935,13 @@ tasks:
 	ctx := context.Background()
 
 	template := &tinkv1.Template{}
+	workflow := &tinkv1.Workflow{}
 	g.Expect(client.Get(ctx, types.NamespacedName{
 		Name:      tinkerbellMachineName,
+		Namespace: clusterNamespace,
+	}, workflow)).To(Succeed(), "Expected workflow to be created")
+	g.Expect(client.Get(ctx, types.NamespacedName{
+		Name:      workflow.Spec.TemplateRef,
 		Namespace: clusterNamespace,
 	}, template)).To(Succeed(), "Expected template to be created")
 
@@ -1734,8 +1949,13 @@ tasks:
 	g.Expect(*template.Spec.Data).To(Equal(clusterTemplateData),
 		"Expected template data to match cluster-level override, diff: %s",
 		cmp.Diff(clusterTemplateData, *template.Spec.Data))
+	condition := findCondition(getTinkerbellMachine(t, client).GetConditions(), machine.TinkerbellMachineTemplateResolvedCondition)
+	g.Expect(condition).NotTo(BeNil())
+	g.Expect(condition.Reason).To(Equal(machine.TinkerbellMachineTemplateFromClusterReason))
+	g.Expect(condition.Message).To(Equal("cluster templateOverride (deprecated)"))
 }
 
+//nolint:staticcheck // Deprecated fields must remain functional for existing objects.
 func Test_Machine_reconciliation_uses_cluster_level_template_override_ref(t *testing.T) {
 	t.Parallel()
 	g := NewWithT(t)
@@ -1786,8 +2006,13 @@ tasks:
 	ctx := context.Background()
 
 	template := &tinkv1.Template{}
+	workflow := &tinkv1.Workflow{}
 	g.Expect(client.Get(ctx, types.NamespacedName{
 		Name:      tinkerbellMachineName,
+		Namespace: clusterNamespace,
+	}, workflow)).To(Succeed(), "Expected workflow to be created")
+	g.Expect(client.Get(ctx, types.NamespacedName{
+		Name:      workflow.Spec.TemplateRef,
 		Namespace: clusterNamespace,
 	}, template)).To(Succeed(), "Expected template to be created")
 
@@ -1795,6 +2020,539 @@ tasks:
 	g.Expect(*template.Spec.Data).To(Equal(refTemplateData),
 		"Expected template data to match referenced template, diff: %s",
 		cmp.Diff(refTemplateData, *template.Spec.Data))
+	condition := findCondition(getTinkerbellMachine(t, client).GetConditions(), machine.TinkerbellMachineTemplateResolvedCondition)
+	g.Expect(condition).NotTo(BeNil())
+	g.Expect(condition.Reason).To(Equal(machine.TinkerbellMachineTemplateFromClusterReason))
+	g.Expect(condition.Message).To(Equal("cluster templateOverrideRef: Template " + clusterNamespace + "/my-shared-template (deprecated)"))
+}
+
+//nolint:staticcheck // This test covers the deprecated machine override.
+func Test_Machine_reconciliation_uses_new_template_fields(t *testing.T) {
+	t.Parallel()
+
+	const (
+		hardwareNamespace = "hardware-namespace"
+		referencedData    = "referenced template data"
+		annotationData    = "hardware annotation template data"
+	)
+
+	tests := []struct {
+		name               string
+		machineInline      string
+		machineOverride    string
+		machineRef         bool
+		clusterInline      string
+		clusterRef         bool
+		hardwareAnnotation bool
+		wantTemplateData   string
+		wantReason         string
+		wantMessage        string
+	}{
+		{
+			name:             "machine templateOverride",
+			machineOverride:  "legacy machine template",
+			wantTemplateData: "legacy machine template",
+			wantReason:       machine.TinkerbellMachineTemplateFromMachineReason,
+			wantMessage:      "machine templateOverride (deprecated)",
+		},
+		{
+			name:             "machine templateInline",
+			machineInline:    "machine inline template data",
+			wantTemplateData: "machine inline template data",
+			wantReason:       machine.TinkerbellMachineTemplateFromMachineReason,
+			wantMessage:      "machine templateInline",
+		},
+		{
+			name:             "machine templateRef",
+			machineRef:       true,
+			wantTemplateData: referencedData,
+			wantReason:       machine.TinkerbellMachineTemplateFromMachineReason,
+			wantMessage:      "machine templateRef: Template hardware-namespace/referenced",
+		},
+		{
+			name:             "cluster templateInline",
+			clusterInline:    "cluster inline template data",
+			wantTemplateData: "cluster inline template data",
+			wantReason:       machine.TinkerbellMachineTemplateFromClusterReason,
+			wantMessage:      "cluster templateInline",
+		},
+		{
+			name:             "cluster templateRef",
+			clusterRef:       true,
+			wantTemplateData: referencedData,
+			wantReason:       machine.TinkerbellMachineTemplateFromClusterReason,
+			wantMessage:      "cluster templateRef: Template hardware-namespace/referenced",
+		},
+		{
+			name:               "hardware annotation takes precedence over machine template",
+			machineInline:      "machine inline template data",
+			hardwareAnnotation: true,
+			wantTemplateData:   annotationData,
+			wantReason:         machine.TinkerbellMachineTemplateFromHardwareReason,
+			wantMessage:        "Template hardware-namespace/annotation-template from Hardware hardware-namespace/" + hardwareName + " annotation " + machine.HardwareTemplateOverrideAnnotation,
+		},
+		{
+			name:               "hardware annotation takes precedence over machine reference",
+			machineRef:         true,
+			hardwareAnnotation: true,
+			wantTemplateData:   annotationData,
+			wantReason:         machine.TinkerbellMachineTemplateFromHardwareReason,
+			wantMessage:        "Template hardware-namespace/annotation-template from Hardware hardware-namespace/" + hardwareName + " annotation " + machine.HardwareTemplateOverrideAnnotation,
+		},
+		{
+			name:               "hardware annotation takes precedence over cluster template",
+			clusterInline:      "cluster inline template data",
+			hardwareAnnotation: true,
+			wantTemplateData:   annotationData,
+			wantReason:         machine.TinkerbellMachineTemplateFromHardwareReason,
+			wantMessage:        "Template hardware-namespace/annotation-template from Hardware hardware-namespace/" + hardwareName + " annotation " + machine.HardwareTemplateOverrideAnnotation,
+		},
+		{
+			name:             "machine template takes precedence over cluster template",
+			machineInline:    "machine inline template data",
+			clusterInline:    "cluster inline template data",
+			wantTemplateData: "machine inline template data",
+			wantReason:       machine.TinkerbellMachineTemplateFromMachineReason,
+			wantMessage:      "machine templateInline",
+		},
+		{
+			name:               "hardware annotation takes precedence over machine and cluster templates",
+			machineInline:      "machine inline template data",
+			clusterInline:      "cluster inline template data",
+			hardwareAnnotation: true,
+			wantTemplateData:   annotationData,
+			wantReason:         machine.TinkerbellMachineTemplateFromHardwareReason,
+			wantMessage:        "Template hardware-namespace/annotation-template from Hardware hardware-namespace/" + hardwareName + " annotation " + machine.HardwareTemplateOverrideAnnotation,
+		},
+		{
+			name:        "no source uses the built-in default",
+			wantReason:  machine.TinkerbellMachineTemplateDefaultReason,
+			wantMessage: "built-in default template (deprecated)",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			hardwareUUID := uuid.New().String()
+			tinkerbellMachine := validTinkerbellMachine(tinkerbellMachineName, clusterNamespace, machineName, hardwareUUID)
+			tinkerbellMachine.Spec.TemplateInline = tt.machineInline
+			tinkerbellMachine.Spec.TemplateOverride = tt.machineOverride
+			if tt.machineRef {
+				tinkerbellMachine.Spec.TemplateRef = &infrastructurev1.LocalObjectRef{Name: "referenced"}
+			}
+
+			tinkerbellCluster := validTinkerbellCluster(clusterName, clusterNamespace)
+			tinkerbellCluster.Spec.TemplateInline = tt.clusterInline
+			if tt.clusterRef {
+				tinkerbellCluster.Spec.TemplateRef = &infrastructurev1.LocalObjectRef{Name: "referenced"}
+			}
+
+			hardware := validHardware(hardwareName, hardwareUUID, hardwareIP)
+			hardware.Namespace = hardwareNamespace
+			if tt.hardwareAnnotation {
+				hardware.Annotations = map[string]string{
+					machine.HardwareTemplateOverrideAnnotation: "annotation-template",
+				}
+			}
+
+			objects := []runtime.Object{
+				tinkerbellMachine,
+				validCluster(clusterName, clusterNamespace),
+				tinkerbellCluster,
+				hardware,
+				validMachine(machineName, clusterNamespace, clusterName),
+				validSecret(machineName, clusterNamespace),
+			}
+			if tt.machineRef || tt.clusterRef {
+				objects = append(objects, &tinkv1.Template{
+					ObjectMeta: metav1.ObjectMeta{Name: "referenced", Namespace: hardwareNamespace},
+					Spec:       tinkv1.TemplateSpec{Data: ptr.To(referencedData)},
+				})
+			}
+			if tt.hardwareAnnotation {
+				objects = append(objects, &tinkv1.Template{
+					ObjectMeta: metav1.ObjectMeta{Name: "annotation-template", Namespace: hardwareNamespace},
+					Spec:       tinkv1.TemplateSpec{Data: ptr.To(annotationData)},
+				})
+			}
+
+			client := kubernetesClientWithObjects(t, objects)
+			_, err := reconcileMachineWithClient(client, tinkerbellMachineName, clusterNamespace)
+			g.Expect(err).NotTo(HaveOccurred())
+
+			workflow := &tinkv1.Workflow{}
+			g.Expect(client.Get(context.Background(), types.NamespacedName{
+				Name:      tinkerbellMachineName,
+				Namespace: hardwareNamespace,
+			}, workflow)).To(Succeed())
+			template := &tinkv1.Template{}
+			g.Expect(client.Get(context.Background(), types.NamespacedName{
+				Name:      workflow.Spec.TemplateRef,
+				Namespace: hardwareNamespace,
+			}, template)).To(Succeed())
+			g.Expect(template.Spec.Data).NotTo(BeNil())
+			if tt.wantTemplateData != "" {
+				g.Expect(*template.Spec.Data).To(Equal(tt.wantTemplateData))
+			} else {
+				g.Expect(*template.Spec.Data).NotTo(BeEmpty())
+			}
+			condition := findCondition(getTinkerbellMachine(t, client).GetConditions(), machine.TinkerbellMachineTemplateResolvedCondition)
+			g.Expect(condition).NotTo(BeNil())
+			g.Expect(condition.Status).To(Equal(metav1.ConditionTrue))
+			g.Expect(condition.Reason).To(Equal(tt.wantReason))
+			g.Expect(condition.Message).To(Equal(tt.wantMessage))
+
+			_, err = reconcileMachineWithClient(client, tinkerbellMachineName, clusterNamespace)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(findCondition(getTinkerbellMachine(t, client).GetConditions(), machine.TinkerbellMachineTemplateResolvedCondition)).To(Equal(condition))
+		})
+	}
+}
+
+//nolint:staticcheck // This test covers deprecated template aliases.
+func Test_Machine_reconciliation_rejects_multiple_template_sources(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name               string
+		machineInline      string
+		machineRef         bool
+		machineOverride    string
+		clusterInline      string
+		clusterRef         bool
+		clusterOverride    string
+		clusterOverrideRef bool
+		hardwareAnnotation bool
+		wantSourceNames    []string
+	}{
+		{
+			name:               "machine conflict is checked when hardware annotation is set",
+			machineInline:      "inline",
+			machineRef:         true,
+			hardwareAnnotation: true,
+			wantSourceNames:    []string{"templateInline", "templateRef"},
+		},
+		{
+			name:            "machine inline and deprecated override",
+			machineInline:   "inline",
+			machineOverride: "legacy",
+			wantSourceNames: []string{"templateInline", "templateOverride"},
+		},
+		{
+			name:            "machine reference and deprecated override",
+			machineRef:      true,
+			machineOverride: "legacy",
+			wantSourceNames: []string{"templateRef", "templateOverride"},
+		},
+		{
+			name:            "machine inline and reference",
+			machineInline:   "inline",
+			machineRef:      true,
+			wantSourceNames: []string{"templateInline", "templateRef"},
+		},
+		{
+			name:            "cluster inline and deprecated override",
+			clusterInline:   "inline",
+			clusterOverride: "legacy",
+			wantSourceNames: []string{"templateInline", "templateOverride"},
+		},
+		{
+			name:            "cluster conflicts are checked when machine source is set",
+			machineInline:   "machine inline",
+			clusterInline:   "cluster inline",
+			clusterOverride: "legacy",
+			wantSourceNames: []string{"templateInline", "templateOverride"},
+		},
+		{
+			name:            "cluster inline and reference",
+			clusterInline:   "inline",
+			clusterRef:      true,
+			wantSourceNames: []string{"templateInline", "templateRef"},
+		},
+		{
+			name:               "cluster reference and deprecated reference",
+			clusterRef:         true,
+			clusterOverrideRef: true,
+			wantSourceNames:    []string{"templateRef", "templateOverrideRef"},
+		},
+		{
+			name:               "cluster deprecated override and reference",
+			clusterOverride:    "legacy",
+			clusterOverrideRef: true,
+			wantSourceNames:    []string{"templateOverride", "templateOverrideRef"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			hardwareUUID := uuid.New().String()
+			tinkerbellMachine := validTinkerbellMachine(tinkerbellMachineName, clusterNamespace, machineName, hardwareUUID)
+			tinkerbellMachine.Spec.TemplateInline = tt.machineInline
+			tinkerbellMachine.Spec.TemplateOverride = tt.machineOverride
+			if tt.machineRef {
+				tinkerbellMachine.Spec.TemplateRef = &infrastructurev1.LocalObjectRef{Name: "referenced"}
+			}
+
+			tinkerbellCluster := validTinkerbellCluster(clusterName, clusterNamespace)
+			tinkerbellCluster.Spec.TemplateInline = tt.clusterInline
+			tinkerbellCluster.Spec.TemplateOverride = tt.clusterOverride
+			if tt.clusterRef {
+				tinkerbellCluster.Spec.TemplateRef = &infrastructurev1.LocalObjectRef{Name: "referenced"}
+			}
+			if tt.clusterOverrideRef {
+				tinkerbellCluster.Spec.TemplateOverrideRef = &infrastructurev1.ObjectRef{Name: "referenced"}
+			}
+
+			hardware := validHardware(hardwareName, hardwareUUID, hardwareIP)
+			if tt.hardwareAnnotation {
+				hardware.Annotations = map[string]string{machine.HardwareTemplateOverrideAnnotation: "referenced"}
+			}
+			objects := []runtime.Object{
+				tinkerbellMachine,
+				validCluster(clusterName, clusterNamespace),
+				tinkerbellCluster,
+				hardware,
+				validMachine(machineName, clusterNamespace, clusterName),
+				validSecret(machineName, clusterNamespace),
+			}
+			_, err := reconcileMachineWithClient(
+				kubernetesClientWithObjects(t, objects),
+				tinkerbellMachineName,
+				clusterNamespace,
+			)
+			g.Expect(err).To(HaveOccurred())
+			for _, sourceName := range tt.wantSourceNames {
+				g.Expect(err.Error()).To(ContainSubstring(sourceName))
+			}
+		})
+	}
+}
+
+func Test_Machine_reconciliation_reports_template_ref_errors(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name               string
+		machineRef         bool
+		machineInline      string
+		clusterRef         bool
+		clusterOverrideRef bool
+		hardwareAnnotation bool
+		templateExists     bool
+		templateData       *string
+		wantField          string
+	}{
+		{
+			name:               "missing hardware template does not fall back to machine",
+			hardwareAnnotation: true,
+			machineInline:      "machine inline",
+			wantField:          "hardware annotation",
+		},
+		{
+			name:       "missing machine template",
+			machineRef: true,
+			wantField:  "machine templateRef",
+		},
+		{
+			name:           "machine template without data",
+			machineRef:     true,
+			templateExists: true,
+			wantField:      "machine templateRef",
+		},
+		{
+			name:           "machine template with empty data",
+			machineRef:     true,
+			templateExists: true,
+			templateData:   ptr.To(""),
+			wantField:      "machine templateRef",
+		},
+		{
+			name:       "missing cluster template",
+			clusterRef: true,
+			wantField:  "cluster templateRef",
+		},
+		{
+			name:           "cluster template without data",
+			clusterRef:     true,
+			templateExists: true,
+			wantField:      "cluster templateRef",
+		},
+		{
+			name:           "cluster template with empty data",
+			clusterRef:     true,
+			templateExists: true,
+			templateData:   ptr.To(""),
+			wantField:      "cluster templateRef",
+		},
+		{
+			name:               "cluster override template with empty data",
+			clusterOverrideRef: true,
+			templateExists:     true,
+			templateData:       ptr.To(""),
+			wantField:          "cluster TemplateOverrideRef",
+		},
+		{
+			name:               "hardware annotation template without data",
+			hardwareAnnotation: true,
+			templateExists:     true,
+			wantField:          "hardware annotation",
+		},
+		{
+			name:               "hardware annotation template with empty data",
+			hardwareAnnotation: true,
+			templateExists:     true,
+			templateData:       ptr.To(""),
+			wantField:          "hardware annotation",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			const hardwareNamespace = "hardware-namespace"
+			hardwareUUID := uuid.New().String()
+			tinkerbellMachine := validTinkerbellMachine(tinkerbellMachineName, clusterNamespace, machineName, hardwareUUID)
+			tinkerbellMachine.Spec.TemplateInline = tt.machineInline
+			if tt.machineRef {
+				tinkerbellMachine.Spec.TemplateRef = &infrastructurev1.LocalObjectRef{Name: "referenced"}
+			}
+			tinkerbellCluster := validTinkerbellCluster(clusterName, clusterNamespace)
+			if tt.clusterRef {
+				tinkerbellCluster.Spec.TemplateRef = &infrastructurev1.LocalObjectRef{Name: "referenced"}
+			}
+			if tt.clusterOverrideRef {
+				//nolint:staticcheck // This test covers the deprecated alias for existing objects.
+				tinkerbellCluster.Spec.TemplateOverrideRef = &infrastructurev1.ObjectRef{
+					Name:      "referenced",
+					Namespace: hardwareNamespace,
+				}
+			}
+			hardware := validHardware(hardwareName, hardwareUUID, hardwareIP)
+			hardware.Namespace = hardwareNamespace
+			if tt.hardwareAnnotation {
+				hardware.Annotations = map[string]string{
+					machine.HardwareTemplateOverrideAnnotation: "referenced",
+				}
+			}
+
+			objects := []runtime.Object{
+				tinkerbellMachine,
+				validCluster(clusterName, clusterNamespace),
+				tinkerbellCluster,
+				hardware,
+				validMachine(machineName, clusterNamespace, clusterName),
+				validSecret(machineName, clusterNamespace),
+			}
+			if tt.templateExists {
+				objects = append(objects, &tinkv1.Template{
+					ObjectMeta: metav1.ObjectMeta{Name: "referenced", Namespace: hardwareNamespace},
+					Spec:       tinkv1.TemplateSpec{Data: tt.templateData},
+				})
+			}
+
+			client := kubernetesClientWithObjects(t, objects)
+			_, err := reconcileMachineWithClient(client, tinkerbellMachineName, clusterNamespace)
+			g.Expect(err).To(HaveOccurred())
+			g.Expect(err.Error()).To(ContainSubstring(tt.wantField))
+			g.Expect(err.Error()).To(ContainSubstring("referenced"))
+			condition := findCondition(getTinkerbellMachine(t, client).GetConditions(), machine.TinkerbellMachineTemplateResolvedCondition)
+			g.Expect(condition).NotTo(BeNil())
+			g.Expect(condition.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(condition.Reason).To(Equal(machine.TinkerbellMachineTemplateResolutionFailedReason))
+			g.Expect(condition.Message).To(ContainSubstring(tt.wantField))
+			g.Expect(apierrors.IsNotFound(client.Get(context.Background(), types.NamespacedName{
+				Name: tinkerbellMachineName, Namespace: hardwareNamespace,
+			}, &tinkv1.Template{}))).To(BeTrue())
+		})
+	}
+}
+
+func Test_Machine_template_selection_status_patch_failure(t *testing.T) {
+	t.Parallel()
+	g := NewWithT(t)
+	hardwareUUID := uuid.NewString()
+	tm := validTinkerbellMachine(tinkerbellMachineName, clusterNamespace, machineName, hardwareUUID)
+	tm.Spec.TemplateInline = "machine template"
+	c := fake.NewClientBuilder().
+		WithScheme(testScheme(g)).
+		WithRuntimeObjects(
+			tm,
+			validCluster(clusterName, clusterNamespace),
+			validTinkerbellCluster(clusterName, clusterNamespace),
+			validHardware(hardwareName, hardwareUUID, hardwareIP),
+			validMachine(machineName, clusterNamespace, clusterName),
+			validSecret(machineName, clusterNamespace),
+		).
+		WithStatusSubresource(&infrastructurev1.TinkerbellMachine{}, &infrastructurev1.TinkerbellCluster{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, c client.Client, name string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if tm, ok := obj.(*infrastructurev1.TinkerbellMachine); ok &&
+					findCondition(tm.GetConditions(), machine.TinkerbellMachineTemplateResolvedCondition) != nil {
+					return fmt.Errorf("forced status patch failure")
+				}
+				return c.SubResource(name).Patch(ctx, obj, patch, opts...)
+			},
+		}).
+		Build()
+
+	_, err := reconcileMachineWithClient(c, tinkerbellMachineName, clusterNamespace)
+	g.Expect(err).To(MatchError(ContainSubstring("persisting template selection")))
+	g.Expect(err).To(MatchError(ContainSubstring("forced status patch failure")))
+	g.Expect(apierrors.IsNotFound(c.Get(context.Background(), types.NamespacedName{
+		Name: tinkerbellMachineName, Namespace: clusterNamespace,
+	}, &tinkv1.Template{}))).To(BeTrue())
+}
+
+func Test_Machine_template_resolution_recovers_after_missing_annotation_template(t *testing.T) {
+	t.Parallel()
+	g := NewWithT(t)
+	hardwareUUID := uuid.NewString()
+	hardware := validHardware(hardwareName, hardwareUUID, hardwareIP)
+	hardware.Annotations = map[string]string{machine.HardwareTemplateOverrideAnnotation: "referenced"}
+	tm := validTinkerbellMachine(tinkerbellMachineName, clusterNamespace, machineName, hardwareUUID)
+	tm.Spec.TemplateInline = "machine template"
+	c := kubernetesClientWithObjects(t, []runtime.Object{
+		tm,
+		validCluster(clusterName, clusterNamespace),
+		validTinkerbellCluster(clusterName, clusterNamespace),
+		hardware,
+		validMachine(machineName, clusterNamespace, clusterName),
+		validSecret(machineName, clusterNamespace),
+	})
+
+	_, err := reconcileMachineWithClient(c, tinkerbellMachineName, clusterNamespace)
+	g.Expect(err).To(HaveOccurred())
+	failed := findCondition(getTinkerbellMachine(t, c).GetConditions(), machine.TinkerbellMachineTemplateResolvedCondition)
+	g.Expect(failed).NotTo(BeNil())
+	g.Expect(failed.Status).To(Equal(metav1.ConditionFalse))
+
+	g.Expect(c.Create(context.Background(), &tinkv1.Template{
+		ObjectMeta: metav1.ObjectMeta{Name: "referenced", Namespace: clusterNamespace},
+		Spec:       tinkv1.TemplateSpec{Data: ptr.To("hardware template")},
+	})).To(Succeed())
+	_, err = reconcileMachineWithClient(c, tinkerbellMachineName, clusterNamespace)
+	g.Expect(err).NotTo(HaveOccurred())
+	resolved := findCondition(getTinkerbellMachine(t, c).GetConditions(), machine.TinkerbellMachineTemplateResolvedCondition)
+	g.Expect(resolved).NotTo(BeNil())
+	g.Expect(resolved.Status).To(Equal(metav1.ConditionTrue))
+	g.Expect(resolved.Reason).To(Equal(machine.TinkerbellMachineTemplateFromHardwareReason))
+	workflow := &tinkv1.Workflow{}
+	g.Expect(c.Get(context.Background(), types.NamespacedName{
+		Name:      tinkerbellMachineName,
+		Namespace: clusterNamespace,
+	}, workflow)).To(Succeed())
+	template := &tinkv1.Template{}
+	g.Expect(c.Get(context.Background(), types.NamespacedName{Name: workflow.Spec.TemplateRef, Namespace: clusterNamespace}, template)).To(Succeed())
+	g.Expect(template.Spec.Data).NotTo(BeNil())
+	g.Expect(*template.Spec.Data).To(Equal("hardware template"))
 }
 
 func Test_Machine_reconciliation_pausing(t *testing.T) {
@@ -1833,6 +2591,9 @@ func Test_Machine_reconciliation_pausing(t *testing.T) {
 		g.Expect(pausedCondition).NotTo(BeNil(), "Expected Paused condition to be set")
 		g.Expect(pausedCondition.Status).To(Equal(metav1.ConditionTrue), "Expected Paused condition to be True")
 		g.Expect(pausedCondition.Reason).To(Equal(clusterv1.PausedReason), "Expected Paused reason")
+		g.Expect(updatedMachine.Status.Phase).To(Equal(infrastructurev1.TinkerbellMachinePhasePending))
+		g.Expect(findCondition(updatedMachine.GetConditions(), clusterv1.ReadyCondition)).To(BeNil(),
+			"A paused machine should not report why it waits")
 	})
 
 	t.Run("sets_paused_condition_when_machine_has_paused_annotation_without_owner", func(t *testing.T) {

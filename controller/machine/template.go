@@ -13,6 +13,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+
+	infrastructurev1 "github.com/tinkerbell/cluster-api-provider-tinkerbell/api/v1beta1"
 )
 
 var (
@@ -143,8 +145,14 @@ func (scope *machineReconcileScope) templateExists() (bool, error) {
 		Namespace: scope.tinkerbellNamespace(),
 	}
 
-	err := scope.tinkerbellClient.Get(scope.ctx, namespacedName, &tinkv1.Template{})
+	templateObject := &tinkv1.Template{}
+	err := scope.tinkerbellClient.Get(scope.ctx, namespacedName, templateObject)
 	if err == nil {
+		if !scope.ownsTemplate(templateObject) {
+			return false, fmt.Errorf("template %q exists but is not owned by TinkerbellMachine %s/%s",
+				namespacedName.String(), scope.tinkerbellMachine.Namespace, scope.tinkerbellMachine.Name)
+		}
+
 		return true, nil
 	}
 
@@ -155,10 +163,87 @@ func (scope *machineReconcileScope) templateExists() (bool, error) {
 	return false, nil
 }
 
-func (scope *machineReconcileScope) clusterTemplateOverride() (string, error) {
+func (scope *machineReconcileScope) ownsTemplate(templateObject *tinkv1.Template) bool {
+	labels := templateObject.GetLabels()
+	if labels[LabelMachineName] != scope.tinkerbellMachine.Name ||
+		labels[LabelMachineNamespace] != scope.tinkerbellMachine.Namespace {
+		return false
+	}
+
+	return scope.hasExpectedTemplateControllerReference(templateObject)
+}
+
+func (scope *machineReconcileScope) hasExpectedTemplateControllerReference(templateObject *tinkv1.Template) bool {
+	if !scope.isExternal() && templateObject.Namespace == scope.tinkerbellMachine.Namespace {
+		owner := metav1.GetControllerOf(templateObject)
+		return owner != nil &&
+			owner.APIVersion == infrastructurev1.GroupVersion.String() &&
+			owner.Kind == "TinkerbellMachine" &&
+			owner.Name == scope.tinkerbellMachine.Name &&
+			owner.UID == scope.tinkerbellMachine.UID
+	}
+
+	return true
+}
+
+type templateSource struct {
+	name       string
+	configured bool
+}
+
+type templateSelection struct {
+	data    string
+	reason  string
+	message string
+}
+
+func validateTemplateSources(resource string, sources ...templateSource) error {
+	var configured []string
+	for _, source := range sources {
+		if source.configured {
+			configured = append(configured, source.name)
+		}
+	}
+	if len(configured) > 1 {
+		return fmt.Errorf("%s has multiple template sources set: %s", resource, strings.Join(configured, ", "))
+	}
+
+	return nil
+}
+
+//nolint:staticcheck // Deprecated fields remain supported as aliases.
+func (scope *machineReconcileScope) validateClusterTemplateSources() error {
+	if scope.tinkerbellCluster == nil {
+		return nil
+	}
+
+	return validateTemplateSources(
+		"cluster",
+		templateSource{name: "templateInline", configured: scope.tinkerbellCluster.Spec.TemplateInline != ""},
+		templateSource{name: "templateRef", configured: scope.tinkerbellCluster.Spec.TemplateRef != nil},
+		templateSource{name: "templateOverride", configured: scope.tinkerbellCluster.Spec.TemplateOverride != ""},
+		templateSource{name: "templateOverrideRef", configured: scope.tinkerbellCluster.Spec.TemplateOverrideRef != nil},
+	)
+}
+
+//nolint:staticcheck // Deprecated fields remain supported as aliases.
+func (scope *machineReconcileScope) clusterTemplateData() (templateSelection, error) {
+	selection := templateSelection{reason: TinkerbellMachineTemplateFromClusterReason}
 	switch {
+	case scope.tinkerbellCluster.Spec.TemplateInline != "":
+		selection.data = scope.tinkerbellCluster.Spec.TemplateInline
+		selection.message = "cluster templateInline"
+	case scope.tinkerbellCluster.Spec.TemplateRef != nil:
+		name := scope.tinkerbellCluster.Spec.TemplateRef.Name
+		data, err := scope.templateDataFromLocalRef(name, "cluster templateRef")
+		if err != nil {
+			return templateSelection{}, err
+		}
+		selection.data = data
+		selection.message = fmt.Sprintf("cluster templateRef: Template %s/%s", scope.tinkerbellNamespace(), name)
 	case scope.tinkerbellCluster.Spec.TemplateOverride != "":
-		return scope.tinkerbellCluster.Spec.TemplateOverride, nil
+		selection.data = scope.tinkerbellCluster.Spec.TemplateOverride
+		selection.message = "cluster templateOverride (deprecated)"
 	case scope.tinkerbellCluster.Spec.TemplateOverrideRef != nil:
 		ref := scope.tinkerbellCluster.Spec.TemplateOverrideRef
 		refTemplate := &tinkv1.Template{}
@@ -167,16 +252,102 @@ func (scope *machineReconcileScope) clusterTemplateOverride() (string, error) {
 			Namespace: cmp.Or(ref.Namespace, scope.tinkerbellNamespace()),
 		}
 		if err := scope.tinkerbellClient.Get(scope.ctx, namespacedName, refTemplate); err != nil {
-			return "", fmt.Errorf("failed to get Template %q referenced by cluster TemplateOverrideRef: %w", namespacedName.String(), err)
+			return templateSelection{}, fmt.Errorf("failed to get Template %q referenced by cluster TemplateOverrideRef: %w", namespacedName.String(), err)
 		}
-		if refTemplate.Spec.Data == nil {
-			return "", fmt.Errorf("%w: %s", ErrTemplateOverrideRefNoData, namespacedName.String())
+		if refTemplate.Spec.Data == nil || *refTemplate.Spec.Data == "" {
+			return templateSelection{}, fmt.Errorf("%w: %s", ErrTemplateOverrideRefNoData, namespacedName.String())
 		}
-
-		return *refTemplate.Spec.Data, nil
+		selection.data = *refTemplate.Spec.Data
+		selection.message = fmt.Sprintf("cluster templateOverrideRef: Template %s (deprecated)", namespacedName.String())
 	}
 
-	return "", nil
+	return selection, nil
+}
+
+func (scope *machineReconcileScope) templateDataFromLocalRef(name, field string) (string, error) {
+	namespacedName := types.NamespacedName{
+		Name:      name,
+		Namespace: scope.tinkerbellNamespace(),
+	}
+	templateObject := &tinkv1.Template{}
+	if err := scope.tinkerbellClient.Get(scope.ctx, namespacedName, templateObject); err != nil {
+		return "", fmt.Errorf("failed to get Template %q referenced by %s: %w", namespacedName.String(), field, err)
+	}
+	if templateObject.Spec.Data == nil || *templateObject.Spec.Data == "" {
+		return "", fmt.Errorf("%s %q has no spec.data", field, namespacedName.String())
+	}
+
+	return *templateObject.Spec.Data, nil
+}
+
+//nolint:staticcheck // Deprecated machine template aliases remain supported.
+func (scope *machineReconcileScope) validateMachineTemplateSources() error {
+	return validateTemplateSources(
+		"machine",
+		templateSource{name: "templateInline", configured: scope.tinkerbellMachine.Spec.TemplateInline != ""},
+		templateSource{name: "templateRef", configured: scope.tinkerbellMachine.Spec.TemplateRef != nil},
+		templateSource{name: "templateOverride", configured: scope.tinkerbellMachine.Spec.TemplateOverride != ""},
+	)
+}
+
+//nolint:staticcheck // Deprecated machine template aliases remain supported.
+func (scope *machineReconcileScope) machineTemplateData() (templateSelection, error) {
+	selection := templateSelection{reason: TinkerbellMachineTemplateFromMachineReason}
+	switch {
+	case scope.tinkerbellMachine.Spec.TemplateInline != "":
+		selection.data = scope.tinkerbellMachine.Spec.TemplateInline
+		selection.message = "machine templateInline"
+	case scope.tinkerbellMachine.Spec.TemplateRef != nil:
+		name := scope.tinkerbellMachine.Spec.TemplateRef.Name
+		data, err := scope.templateDataFromLocalRef(name, "machine templateRef")
+		if err != nil {
+			return templateSelection{}, err
+		}
+		selection.data = data
+		selection.message = fmt.Sprintf("machine templateRef: Template %s/%s", scope.tinkerbellNamespace(), name)
+	case scope.tinkerbellMachine.Spec.TemplateOverride != "":
+		selection.data = scope.tinkerbellMachine.Spec.TemplateOverride
+		selection.message = "machine templateOverride (deprecated)"
+	}
+	return selection, nil
+}
+
+func (scope *machineReconcileScope) templateData(hw *tinkv1.Hardware) (templateSelection, error) {
+	if err := scope.validateClusterTemplateSources(); err != nil {
+		return templateSelection{}, err
+	}
+	if err := scope.validateMachineTemplateSources(); err != nil {
+		return templateSelection{}, err
+	}
+
+	annotationData, err := scope.templateFromAnnotation(hw)
+	if err != nil {
+		return templateSelection{}, fmt.Errorf("failed to get template from hardware annotation: %w", err)
+	}
+	if annotationData != "" {
+		return templateSelection{
+			data:   annotationData,
+			reason: TinkerbellMachineTemplateFromHardwareReason,
+			message: fmt.Sprintf("Template %s/%s from Hardware %s/%s annotation %s",
+				hw.Namespace, hw.Annotations[HardwareTemplateOverrideAnnotation], hw.Namespace, hw.Name, HardwareTemplateOverrideAnnotation),
+		}, nil
+	}
+
+	selection, err := scope.machineTemplateData()
+	if err != nil || selection.data != "" {
+		return selection, err
+	}
+	selection, err = scope.clusterTemplateData()
+	if err != nil || selection.data != "" {
+		return selection, err
+	}
+	data, err := scope.generateDefaultTemplate(hw)
+	if err != nil {
+		return templateSelection{}, err
+	}
+	return templateSelection{
+		data: data, reason: TinkerbellMachineTemplateDefaultReason, message: "built-in default template (deprecated)",
+	}, nil
 }
 
 func (scope *machineReconcileScope) createTemplate(hw *tinkv1.Hardware) error {
@@ -184,34 +355,16 @@ func (scope *machineReconcileScope) createTemplate(hw *tinkv1.Hardware) error {
 		return ErrHardwareMissingDiskConfiguration
 	}
 
-	templateData := scope.tinkerbellMachine.Spec.TemplateOverride
-	if templateData == "" {
-		scope.log.Info("tinkerbellMachine.Spec.TemplateOverride is empty, trying from hardware annotation")
-		tmplFromAnnotation, err := scope.templateFromAnnotation(hw)
-		if err != nil {
-			return fmt.Errorf("failed to get template from hardware annotation: %w", err)
-		}
-		templateData = tmplFromAnnotation
+	selection, err := scope.templateData(hw)
+	if err != nil {
+		scope.setTemplateResolutionFailedCondition(err)
+		return err
 	}
-
-	// If still no template, try the cluster-level overrides.
-	if templateData == "" {
-		clusterData, err := scope.clusterTemplateOverride()
-		if err != nil {
-			return err
-		}
-		templateData = clusterData
+	scope.setTemplateResolvedCondition(selection)
+	if err := scope.patch(); err != nil {
+		return fmt.Errorf("persisting template selection: %w", err)
 	}
-
-	// If still no template, generate the default one.
-	if templateData == "" {
-		scope.log.Info("no template override found, generating default template")
-		defaultTemplate, err := scope.generateDefaultTemplate(hw)
-		if err != nil {
-			return err
-		}
-		templateData = defaultTemplate
-	}
+	scope.log.Info("resolved template", "source", selection.reason, "detail", selection.message)
 
 	templateObject := &tinkv1.Template{
 		ObjectMeta: metav1.ObjectMeta{
@@ -219,7 +372,7 @@ func (scope *machineReconcileScope) createTemplate(hw *tinkv1.Hardware) error {
 			Namespace: scope.tinkerbellNamespace(),
 		},
 		Spec: tinkv1.TemplateSpec{
-			Data: &templateData,
+			Data: &selection.data,
 		},
 	}
 
@@ -281,6 +434,9 @@ func (scope *machineReconcileScope) templateFromAnnotation(hw *tinkv1.Hardware) 
 		if err := scope.tinkerbellClient.Get(scope.ctx, namespacedName, overrideTemplate); err != nil {
 			return "", fmt.Errorf("failed to get Template %q specified in hardware annotation: %w", templateName, err)
 		}
+		if overrideTemplate.Spec.Data == nil || *overrideTemplate.Spec.Data == "" {
+			return "", fmt.Errorf("template %q specified in hardware annotation has no spec.data", namespacedName.String())
+		}
 		scope.log.V(4).Info("found template override in Hardware annotations, using it as template", "templateName", templateName)
 		templateData = *overrideTemplate.Spec.Data
 	}
@@ -321,29 +477,31 @@ func (scope *machineReconcileScope) removeTemplate() error {
 		Name:      scope.tinkerbellMachine.Name,
 		Namespace: scope.tinkerbellNamespace(),
 	}
+	templateObject := &tinkv1.Template{}
 
-	template := &tinkv1.Template{}
-
-	err := scope.tinkerbellClient.Get(scope.ctx, namespacedName, template)
+	err := scope.tinkerbellClient.Get(scope.ctx, namespacedName, templateObject)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			scope.log.Info("Template already removed", "name", namespacedName)
-
 			return nil
 		}
 
 		return fmt.Errorf("checking if template exists: %w", err)
 	}
 
-	scope.log.Info("Removing Template", "name", namespacedName)
+	if !scope.ownsTemplate(templateObject) {
+		scope.log.Info("Leaving Template not owned by machine", "name", namespacedName)
+		return nil
+	}
 
-	if err := scope.tinkerbellClient.Delete(scope.ctx, template); err != nil {
+	scope.log.Info("Removing Template", "name", namespacedName)
+	if err := scope.tinkerbellClient.Delete(scope.ctx, templateObject); err != nil {
 		return fmt.Errorf("ensuring template has been removed: %w", err)
 	}
 
 	return nil
 }
 
+//nolint:staticcheck // Image lookup fields are deprecated but remain supported by the default template.
 func (scope *machineReconcileScope) imageURL() (string, error) {
 	imageLookupFormat := scope.tinkerbellMachine.Spec.ImageLookupFormat
 	if imageLookupFormat == "" {

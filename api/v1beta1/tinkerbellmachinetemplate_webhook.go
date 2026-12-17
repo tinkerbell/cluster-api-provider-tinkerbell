@@ -37,9 +37,26 @@ func (m *TinkerbellMachineTemplate) SetupWebhookWithManager(mgr ctrl.Manager) er
 
 // ValidateCreate implements admission.Validator so a webhook will be registered for the type.
 func (m *TinkerbellMachineTemplate) ValidateCreate(_ context.Context, tmt *TinkerbellMachineTemplate) (admission.Warnings, error) {
-	var allErrs field.ErrorList
+	return nil, aggregateObjErrors(tmt.GroupVersionKind().GroupKind(), tmt.Name, tmt.validateTemplateSpec())
+}
 
-	spec := tmt.Spec.Template.Spec
+// ValidateUpdate implements admission.Validator so a webhook will be registered for the type.
+func (m *TinkerbellMachineTemplate) ValidateUpdate(_ context.Context, oldTMT *TinkerbellMachineTemplate, newTMT *TinkerbellMachineTemplate) (admission.Warnings, error) {
+	allErrs := newTMT.validateTemplateSpec()
+	if len(allErrs) > 0 {
+		return nil, aggregateObjErrors(newTMT.GroupVersionKind().GroupKind(), newTMT.Name, allErrs)
+	}
+
+	if !reflect.DeepEqual(newTMT.Spec, oldTMT.Spec) {
+		return nil, apierrors.NewBadRequest("TinkerbellMachineTemplate.Spec is immutable")
+	}
+
+	return nil, nil
+}
+
+func (m *TinkerbellMachineTemplate) validateTemplateSpec() field.ErrorList {
+	var allErrs field.ErrorList
+	spec := m.Spec.Template.Spec
 	fieldBasePath := field.NewPath("spec", "template", "spec")
 
 	if spec.ProviderID != "" {
@@ -50,16 +67,7 @@ func (m *TinkerbellMachineTemplate) ValidateCreate(_ context.Context, tmt *Tinke
 		allErrs = append(allErrs, field.Forbidden(fieldBasePath.Child("hardwareName"), "cannot be set in templates"))
 	}
 
-	return nil, aggregateObjErrors(tmt.GroupVersionKind().GroupKind(), tmt.Name, allErrs)
-}
-
-// ValidateUpdate implements admission.Validator so a webhook will be registered for the type.
-func (m *TinkerbellMachineTemplate) ValidateUpdate(_ context.Context, oldTMT *TinkerbellMachineTemplate, newTMT *TinkerbellMachineTemplate) (admission.Warnings, error) {
-	if !reflect.DeepEqual(newTMT.Spec, oldTMT.Spec) {
-		return nil, apierrors.NewBadRequest("TinkerbellMachineTemplate.Spec is immutable")
-	}
-
-	return nil, nil
+	return allErrs
 }
 
 // ValidateDelete implements admission.Validator so a webhook will be registered for the type.

@@ -46,6 +46,7 @@ func Test_Machine_conditions_while_waiting_for_hardware_then_claiming_it(t *test
 	g.Expect(err).NotTo(HaveOccurred())
 
 	tm := getTinkerbellMachine(t, c)
+	g.Expect(tm.Status.Phase).To(Equal(infrastructurev1.TinkerbellMachinePhasePending))
 
 	claimed := findCondition(tm.GetConditions(), machine.TinkerbellMachineHardwareClaimedCondition)
 	g.Expect(claimed).NotTo(BeNil())
@@ -115,6 +116,27 @@ func Test_Machine_conditions_ready_when_workflow_succeeds(t *testing.T) {
 	g.Expect(ready.Reason).To(Equal(machine.TinkerbellMachineReadyReason))
 	g.Expect(findCondition(tm.GetConditions(), machine.TinkerbellMachineHardwareClaimedCondition).Status).
 		To(Equal(metav1.ConditionTrue))
+	g.Expect(findCondition(tm.GetConditions(), machine.TinkerbellMachineTemplateResolvedCondition)).To(BeNil())
+}
+
+func Test_Machine_template_condition_is_set_when_generating_template(t *testing.T) {
+	t.Parallel()
+	g := NewWithT(t)
+	hardwareUUID := uuid.NewString()
+	c := kubernetesClientWithObjects(t, []runtime.Object{
+		validTinkerbellMachine(tinkerbellMachineName, clusterNamespace, machineName, hardwareUUID),
+		validCluster(clusterName, clusterNamespace),
+		validTinkerbellCluster(clusterName, clusterNamespace),
+		validHardware(hardwareName, hardwareUUID, hardwareIP),
+		validMachine(machineName, clusterNamespace, clusterName),
+		validSecret(machineName, clusterNamespace),
+	})
+
+	_, err := reconcileMachineWithClient(c, tinkerbellMachineName, clusterNamespace)
+	g.Expect(err).NotTo(HaveOccurred())
+	condition := findCondition(getTinkerbellMachine(t, c).GetConditions(), machine.TinkerbellMachineTemplateResolvedCondition)
+	g.Expect(condition).NotTo(BeNil())
+	g.Expect(condition.Status).To(Equal(metav1.ConditionTrue))
 }
 
 func Test_Machine_conditions_not_ready_when_workflow_fails(t *testing.T) {
@@ -142,7 +164,7 @@ func Test_Machine_conditions_not_ready_when_workflow_fails(t *testing.T) {
 	ready := findCondition(getTinkerbellMachine(t, c).GetConditions(), clusterv1.ReadyCondition)
 	g.Expect(ready).NotTo(BeNil())
 	g.Expect(ready.Status).To(Equal(metav1.ConditionFalse))
-	g.Expect(ready.Reason).To(Equal(machine.TinkerbellMachineNotProvisionedReason))
+	g.Expect(ready.Reason).To(Equal(machine.TinkerbellMachineWorkflowFailedReason))
 }
 
 func Test_Machine_conditions_ready_stays_true_once_provisioned(t *testing.T) {
@@ -208,6 +230,7 @@ func Test_Machine_conditions_ready_stays_true_for_machines_provisioned_before_v0
 	ready := findCondition(getTinkerbellMachine(t, c).GetConditions(), clusterv1.ReadyCondition)
 	g.Expect(ready).NotTo(BeNil())
 	g.Expect(ready.Status).To(Equal(metav1.ConditionTrue))
+	g.Expect(getTinkerbellMachine(t, c).Status.Phase).To(Equal(infrastructurev1.TinkerbellMachinePhaseProvisioned))
 }
 
 func Test_Machine_conditions_waiting_when_hardware_claim_conflicts(t *testing.T) {
