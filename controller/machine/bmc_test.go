@@ -242,8 +242,9 @@ func Test_DeleteMachineWithDependencies_powers_off_on_every_delete(t *testing.T)
 	}
 }
 
-// With the Hardware in the TinkerbellMachine's namespace, the Job has an owner reference, and
-// the delete still removes it, as it does when the Job has none.
+// Even with the Hardware in the TinkerbellMachine's namespace, the Job must have no owner
+// reference: in a foreground deletion, the garbage collector would delete it before it completes.
+// The labels must still tie it to the TinkerbellMachine, and the delete must still remove it.
 func Test_DeleteMachineWithDependencies_same_namespace(t *testing.T) {
 	t.Parallel()
 	g := NewWithT(t)
@@ -253,7 +254,9 @@ func Test_DeleteMachineWithDependencies_same_namespace(t *testing.T) {
 	scope := deletingMachineScope(g, c, bmcTestTinkerbellNamespace, "uid-1")
 	g.Expect(scope.DeleteMachineWithDependencies()).To(MatchError(ContainSubstring("requeue")))
 	job := expectPowerOffPending(g, c, bmcTestTinkerbellNamespace, "poweroff-uid-1")
-	g.Expect(job.OwnerReferences).To(ConsistOf(HaveField("UID", types.UID("uid-1"))))
+	g.Expect(job.OwnerReferences).To(BeEmpty(), "the garbage collector must not own the Job")
+	g.Expect(job.Labels).To(HaveKeyWithValue(LabelMachineName, bmcTestMachineName))
+	g.Expect(job.Labels).To(HaveKeyWithValue(LabelMachineNamespace, bmcTestTinkerbellNamespace))
 
 	completeJob(g, c, "poweroff-uid-1")
 	g.Expect(reloadMachineScope(g, c, bmcTestTinkerbellNamespace).DeleteMachineWithDependencies()).To(Succeed())

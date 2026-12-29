@@ -60,9 +60,11 @@ These labels are **always set**, regardless of whether CAPT is running in local
 or external mode. They enable label-based watches and cleanup for
 cross-namespace and cross-cluster resources.
 
-In local mode, when Tinkerbell resources are in the **same namespace** as the
+In local mode, when Templates and Workflows are in the **same namespace** as the
 `TinkerbellMachine`, a standard Kubernetes controller owner reference is also
-set for backward compatibility. When resources are in a **different namespace**,
+set for backward compatibility. The power off Job never has one: during a
+foreground deletion, Kubernetes would garbage collect the Job before it
+completes. CAPT deletes the Job itself. When resources are in a **different namespace**,
 only the labels are used because owner references cannot cross namespace
 boundaries. See the [QUICK-START guide](QUICK-START.md#cross-namespace-support)
 for details on local cross-namespace usage.
