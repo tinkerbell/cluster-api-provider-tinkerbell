@@ -48,9 +48,11 @@ func (scope *machineReconcileScope) createPowerOffJob(hw *tinkv1.Hardware) error
 		},
 	}
 
-	if err := scope.setResourceOwnership(bmcJob); err != nil {
-		return fmt.Errorf("setting BMCJob ownership: %w", err)
-	}
+	// Only label the Job, never give it an owner reference. The Job is created while the
+	// TinkerbellMachine is being deleted: if that is a foreground deletion, the garbage collector
+	// deletes the TinkerbellMachine's dependents, so it would delete the Job before it completes,
+	// each time it is recreated. removePowerOffJobs deletes the Job instead.
+	scope.setMachineLabels(bmcJob)
 
 	if err := scope.tinkerbellClient.Create(scope.ctx, bmcJob); err != nil {
 		return fmt.Errorf("creating BMCJob: %w", err)
@@ -105,10 +107,9 @@ func (scope *machineReconcileScope) ensureBMCJobCompletionForDelete(hardware *ti
 	return fmt.Errorf("requeue, bmc job %s/%s is not completed", bmcJob.Namespace, bmcJob.Name)
 }
 
-// removePowerOffJobs deletes the power off BMCJob once the delete no longer needs it. A Job in
-// another namespace or cluster has no owner reference, so nothing else garbage collects it. It
-// also deletes a Job left by earlier versions under the legacy name, when its labels show it was
-// created for this TinkerbellMachine.
+// removePowerOffJobs deletes the power off BMCJob once the delete no longer needs it. The Job has
+// no owner reference, so nothing else garbage collects it. It also deletes a Job left by earlier
+// versions under the legacy name, when its labels show it was created for this TinkerbellMachine.
 func (scope *machineReconcileScope) removePowerOffJobs() error {
 	if err := scope.removePowerOffJob(); err != nil {
 		return err

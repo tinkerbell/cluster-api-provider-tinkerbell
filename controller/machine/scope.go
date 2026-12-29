@@ -134,6 +134,19 @@ func (scope *machineReconcileScope) tinkerbellNamespace() string {
 	return scope.tinkerbellMachine.Namespace
 }
 
+// setMachineLabels labels obj with the name and namespace of the TinkerbellMachine it was created
+// for. Watches and cleanup rely on these labels.
+func (scope *machineReconcileScope) setMachineLabels(obj client.Object) {
+	labels := obj.GetLabels()
+	if labels == nil {
+		labels = make(map[string]string, 2)
+	}
+
+	labels[LabelMachineName] = scope.tinkerbellMachine.Name
+	labels[LabelMachineNamespace] = scope.tinkerbellMachine.Namespace
+	obj.SetLabels(labels)
+}
+
 // setResourceOwnership configures ownership on objects.
 //
 // Labels (LabelMachineName + LabelMachineNamespace) are always set so that
@@ -143,14 +156,7 @@ func (scope *machineReconcileScope) tinkerbellNamespace() string {
 // lives in the same namespace as the TinkerbellMachine AND we are not in
 // external mode (owner references cannot cross namespace or cluster boundaries).
 func (scope *machineReconcileScope) setResourceOwnership(obj client.Object) error {
-	labels := obj.GetLabels()
-	if labels == nil {
-		labels = make(map[string]string, 2)
-	}
-
-	labels[LabelMachineName] = scope.tinkerbellMachine.Name
-	labels[LabelMachineNamespace] = scope.tinkerbellMachine.Namespace
-	obj.SetLabels(labels)
+	scope.setMachineLabels(obj)
 
 	// Owner references only work within the same namespace on the same cluster.
 	if !scope.isExternal() && obj.GetNamespace() == scope.tinkerbellMachine.Namespace {
